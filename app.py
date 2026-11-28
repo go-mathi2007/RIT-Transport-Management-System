@@ -4961,13 +4961,17 @@ def push_subscribe():
 
 def is_valid_institutional_email(email: str) -> bool:
     """
-    Validates institutional email addresses for RIT Students & Faculty.
+    Validates institutional email addresses for RIT Students & Faculty with RFC-style syntax rules.
     Accepts:
       - Main institutional domain: user@ritchennai.edu.in
       - Department subdomains: user@cse.ritchennai.edu.in, user@ece.ritchennai.edu.in,
         user@it.ritchennai.edu.in, user@anydepartment.ritchennai.edu.in,
         user@sub.department.ritchennai.edu.in
     Rejects:
+      - Total length exceeding 254 characters (RFC 5321)
+      - Local-part length exceeding 64 characters (RFC 5321)
+      - Leading or trailing dots in local part (e.g., .user@..., user.@...)
+      - Consecutive dots in local part (e.g., user..name@...)
       - Public email providers (e.g., gmail.com, yahoo.com)
       - Lookalikes / suffix spoofing (e.g., ritchennai.edu.in.example.com, fake-ritchennai.edu.in)
       - Non-institutional domains (e.g., ritchennai.com, ritchennai.edu.com)
@@ -4976,10 +4980,36 @@ def is_valid_institutional_email(email: str) -> bool:
     if not email or not isinstance(email, str):
         return False
     normalized = email.strip().lower()
-    return bool(re.match(
-        r"^[a-zA-Z0-9_.+-]+@(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)*ritchennai\.edu\.in$",
-        normalized
-    ))
+
+    # Enforce total email length (RFC 5321 maximum 254 characters)
+    if len(normalized) > 254:
+        return False
+
+    # Must contain exactly one '@' separator
+    if normalized.count("@") != 1:
+        return False
+
+    local_part, domain_part = normalized.split("@", 1)
+
+    # Enforce local-part length (RFC 5321: 1 to 64 characters)
+    if not (1 <= len(local_part) <= 64):
+        return False
+
+    # Reject leading or trailing dots in local-part
+    if local_part.startswith(".") or local_part.endswith("."):
+        return False
+
+    # Reject consecutive dots in local-part
+    if ".." in local_part:
+        return False
+
+    # Local-part allowed characters: alphanumeric and . _ + -
+    if not re.match(r"^[a-zA-Z0-9_.+-]+$", local_part):
+        return False
+
+    # Preserve all currently accepted institutional domains and subdomains
+    domain_pattern = r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)*ritchennai\.edu\.in$"
+    return bool(re.match(domain_pattern, domain_part))
 
 
 def get_domain_mx_hosts(domain: str) -> list:
