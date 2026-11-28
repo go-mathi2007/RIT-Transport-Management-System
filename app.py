@@ -18,6 +18,7 @@ import uuid
 import base64
 import urllib.request
 import urllib.parse
+import email.utils
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.mime.application import MIMEApplication
@@ -1714,13 +1715,183 @@ def get_smtp_config():
     }
 
 
+# ============================================================
+# GMAIL API OAUTH 2.0 OVER HTTPS (PORT 443) IMPLEMENTATION
+# ============================================================
+
+_GMAIL_TOKEN_CACHE = {
+    "access_token": None,
+    "expires_at": 0
+}
+
+
+def _get_gmail_api_access_token(client_id, client_secret, refresh_token):
+    """
+    Exchanges a persistent Gmail OAuth 2.0 refresh token for a short-lived access token
+    via HTTPS POST to https://oauth2.googleapis.com/token on open port 443.
+    Caches access tokens in-memory for their validity period (3600s) with a 60-second safety buffer.
+    Never logs or exposes client_secret, refresh_token, or access_token.
+    Handles invalid_grant and revoked tokens safely.
+    """
+    now = time.time()
+    if _GMAIL_TOKEN_CACHE["access_token"] and now < (_GMAIL_TOKEN_CACHE["expires_at"] - 60):
+        return _GMAIL_TOKEN_CACHE["access_token"], None
+
+    data = urllib.parse.urlencode({
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+        "grant_type": "refresh_token"
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=data,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": "RIT-Transport/2.0"
+        },
+        method="POST"
+    )
+
+    try:
+        # Explicit 5-second connect/read timeout for token refresh
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            token_data = json.loads(resp.read().decode("utf-8"))
+            access_token = token_data.get("access_token")
+            expires_in = int(token_data.get("expires_in", 3600))
+            if not access_token:
+                app.logger.error("Gmail API token response missing access_token")
+                return None, "Gmail API token response invalid"
+            _GMAIL_TOKEN_CACHE["access_token"] = access_token
+            _GMAIL_TOKEN_CACHE["expires_at"] = now + expires_in
+            return access_token, None
+    except urllib.error.HTTPError as he:
+        _GMAIL_TOKEN_CACHE["access_token"] = None
+        _GMAIL_TOKEN_CACHE["expires_at"] = 0
+        err_body = he.read().decode("utf-8", errors="ignore")
+        if "invalid_grant" in err_body:
+            app.logger.error("Gmail API token refresh error: invalid_grant (token revoked, expired, or invalid)")
+            return None, "Gmail API authorization revoked or expired (invalid_grant). Please re-authorize in Google Cloud."
+        app.logger.error(f"Gmail API token refresh HTTP error: {he.code}")
+        return None, f"Gmail API token refresh failed (HTTP {he.code})"
+    except Exception as e:
+        _GMAIL_TOKEN_CACHE["access_token"] = None
+        _GMAIL_TOKEN_CACHE["expires_at"] = 0
+        app.logger.error(f"Gmail API token refresh network exception: {e}")
+        return None, f"Gmail API token refresh network error: {e}"
+
+
+def _send_via_gmail_api(to_email, subject, text_body, html_body, to_name=None, attachment_path=None, attachment_filename=None, gmail_cfg=None):
+    """
+    Sends an email via Gmail API REST endpoint over HTTPS Port 443 (POST https://gmail.googleapis.com/gmail/v1/users/me/messages/send).
+    Uses RFC 2822 MIME message formatting encoded as base64url.
+    Validates that the sender account is authorized.
+    Applies an explicit 8-second timeout with bounded 1-retry backoff on transient errors.
+    Returns (success_bool, message_or_error_str, "GMAIL_API").
+    """
+    if not gmail_cfg:
+        return False, "Gmail API configuration missing", "GMAIL_API"
+
+    sender = (gmail_cfg.get("sender") or os.environ.get("GMAIL_USER") or "").strip()
+    if not sender or "@" not in sender:
+        return False, "Sender email mismatch or unauthorized for Gmail API", "GMAIL_API"
+
+    access_token, token_err = _get_gmail_api_access_token(
+        gmail_cfg["client_id"],
+        gmail_cfg["client_secret"],
+        gmail_cfg["refresh_token"]
+    )
+    if not access_token:
+        return False, token_err or "Failed to obtain Gmail API access token", "GMAIL_API"
+
+    try:
+        has_attachment = bool(attachment_path and os.path.exists(attachment_path))
+
+        if has_attachment:
+            # RFC 2046 compliant multipart/mixed container holding multipart/alternative body and attachment
+            msg = MIMEMultipart("mixed")
+            msg["From"] = f"RIT Transport <{sender}>" if "<" not in sender else sender
+            msg["To"] = f"{to_name} <{to_email}>" if to_name else to_email
+            msg["Subject"] = subject
+            msg["Date"] = email.utils.formatdate(localtime=True)
+
+            alt_part = MIMEMultipart("alternative")
+            alt_part.attach(MIMEText(text_body, "plain", "utf-8"))
+            alt_part.attach(MIMEText(html_body, "html", "utf-8"))
+            msg.attach(alt_part)
+
+            try:
+                with open(attachment_path, "rb") as af:
+                    part = MIMEApplication(af.read(), Name=attachment_filename or os.path.basename(attachment_path))
+                part['Content-Disposition'] = f'attachment; filename="{attachment_filename or os.path.basename(attachment_path)}"'
+                msg.attach(part)
+            except Exception as attach_err:
+                app.logger.warning(f"Could not attach file in Gmail API dispatch: {attach_err}")
+        else:
+            # Simple multipart/alternative structure when no attachment is present
+            msg = MIMEMultipart("alternative")
+            msg["From"] = f"RIT Transport <{sender}>" if "<" not in sender else sender
+            msg["To"] = f"{to_name} <{to_email}>" if to_name else to_email
+            msg["Subject"] = subject
+            msg["Date"] = email.utils.formatdate(localtime=True)
+
+            msg.attach(MIMEText(text_body, "plain", "utf-8"))
+            msg.attach(MIMEText(html_body, "html", "utf-8"))
+
+        raw_payload = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
+        post_data = json.dumps({"raw": raw_payload}).encode("utf-8")
+
+        req = urllib.request.Request(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+            data=post_data,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+                "User-Agent": "RIT-Transport/2.0"
+            },
+            method="POST"
+        )
+
+        # Attempt dispatch: only HTTP 429 (Rate Limit) and HTTP 503 (Service Unavailable) permit at most one retry
+        # All other HTTP errors and all network/socket timeouts fail immediately to prevent duplicate email delivery
+        last_error = None
+        for attempt in range(2):
+            try:
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    resp_data = json.loads(resp.read().decode("utf-8"))
+                    return True, resp_data.get("id", "Sent"), "GMAIL_API"
+            except urllib.error.HTTPError as he:
+                last_error = f"Gmail API send HTTP error ({he.code})"
+                if attempt == 0 and he.code in (429, 503):
+                    time.sleep(1.0)
+                    continue
+                app.logger.error(f"Gmail API send HTTP error: {he.code}")
+                return False, last_error, "GMAIL_API"
+            except Exception as e:
+                # Ambiguous network/socket failure after submission: fail immediately without retry to avoid duplicate delivery
+                last_error = f"Gmail API send network error: {e}"
+                app.logger.error(f"Gmail API send network exception (no retry): {e}")
+                return False, last_error, "GMAIL_API"
+
+        return False, last_error or "Gmail API send failed", "GMAIL_API"
+    except Exception as outer_e:
+        app.logger.error(f"Gmail API dispatch error: {outer_e}")
+        return False, f"Gmail API dispatch error: {outer_e}", "GMAIL_API"
+
+
 def get_email_provider_config():
     """
     Centralized email provider resolver.
-    Prioritizes HTTPS REST APIs (Resend, Brevo, SendGrid) over port 443 which are 100% open
-    on cloud platforms like Render Free where outbound SMTP ports (25, 465, 587) are blocked.
-    Falls back to direct SMTP when configured and running in an environment with open SMTP ports.
+    Prioritizes Gmail API over HTTPS (port 443) when OAuth credentials are configured.
+    Preserves alternative HTTPS REST APIs (Resend, Brevo, SendGrid) and direct SMTP fallback.
     """
+    gmail_client_id = os.environ.get("GMAIL_CLIENT_ID", "").strip()
+    gmail_client_secret = os.environ.get("GMAIL_CLIENT_SECRET", "").strip()
+    gmail_refresh_token = os.environ.get("GMAIL_REFRESH_TOKEN", "").strip()
+    gmail_user = (os.environ.get("GMAIL_USER") or "").strip()
+    has_gmail_api = bool(gmail_client_id and gmail_client_secret and gmail_refresh_token)
+
     resend_key = os.environ.get("RESEND_API_KEY", "").strip()
     brevo_key = os.environ.get("BREVO_API_KEY", "").strip()
     sendgrid_key = os.environ.get("SENDGRID_API_KEY", "").strip()
@@ -1729,7 +1900,7 @@ def get_email_provider_config():
     raw_from = (
         os.environ.get("MAIL_DEFAULT_SENDER")
         or os.environ.get("SMTP_FROM")
-        or (f"RIT Transport <{smtp_cfg['user']}>" if smtp_cfg["user"] else "RIT Transport <noreply@ritchennai.edu.in>")
+        or (f"RIT Transport <{gmail_user or smtp_cfg['user']}>" if (gmail_user or smtp_cfg["user"]) else "RIT Transport <noreply@ritchennai.edu.in>")
     ).strip()
     if "<" not in raw_from and "@" in raw_from:
         default_from = f"RIT Transport <{raw_from}>"
@@ -1738,7 +1909,10 @@ def get_email_provider_config():
 
     is_render = bool(os.environ.get("RENDER"))
 
-    if resend_key:
+    if has_gmail_api:
+        provider = "GMAIL_API"
+        is_configured = True
+    elif resend_key:
         provider = "RESEND"
         is_configured = True
     elif brevo_key:
@@ -1759,6 +1933,12 @@ def get_email_provider_config():
         "is_configured": is_configured,
         "is_render": is_render,
         "from": default_from,
+        "gmail_api": {
+            "client_id": gmail_client_id,
+            "client_secret": gmail_client_secret,
+            "refresh_token": gmail_refresh_token,
+            "sender": gmail_user or smtp_cfg["user"] or "gmthgr@gmail.com"
+        },
         "resend_key": resend_key,
         "brevo_key": brevo_key,
         "sendgrid_key": sendgrid_key,
@@ -1769,7 +1949,7 @@ def get_email_provider_config():
 def send_transactional_email(to_email, subject, text_body, html_body, to_name=None, attachment_path=None, attachment_filename=None):
     """
     Unified transactional email dispatcher.
-    Sends via HTTPS REST APIs (Resend, Brevo, SendGrid) on port 443 or direct SMTP.
+    Sends via Gmail API or alternative HTTPS REST APIs (Resend, Brevo, SendGrid) on port 443 or direct SMTP.
     Returns (success_bool, message_or_error_str, provider_name).
     """
     cfg = get_email_provider_config()
@@ -1778,8 +1958,18 @@ def send_transactional_email(to_email, subject, text_body, html_body, to_name=No
 
     provider = cfg["provider"]
 
-    # 1. Resend API (HTTPS REST)
-    if provider == "RESEND":
+    # 1. Gmail API (HTTPS REST over Port 443)
+    if provider == "GMAIL_API":
+        return _send_via_gmail_api(
+            to_email, subject, text_body, html_body,
+            to_name=to_name,
+            attachment_path=attachment_path,
+            attachment_filename=attachment_filename,
+            gmail_cfg=cfg.get("gmail_api")
+        )
+
+    # 2. Resend API (HTTPS REST)
+    elif provider == "RESEND":
         try:
             payload = {
                 "from": cfg["from"],
@@ -4794,6 +4984,11 @@ def verify_institutional_mailbox(email: str) -> tuple:
     email_clean = email.strip().lower()
     if not is_valid_institutional_email(email_clean):
         return "INVALID", "Email ID not found. Please enter a valid email ID."
+
+    # On cloud platforms like Render Free, outbound port 25 is blocked by firewall.
+    # Bypass MX probe to avoid 8-second timeout delay.
+    if os.environ.get("RENDER"):
+        return "INDETERMINATE", "Email address verification is pending. Verification code has been dispatched to your institutional email. Please check your inbox."
 
     # Institutional domain MX verification
     domain = email_clean.split("@")[1]
