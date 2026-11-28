@@ -250,6 +250,7 @@
 
         <div class="portal-actions">
             <span class="role-chip" style="background:#e0f2fe; color:#0369a1;">🛡️ Incharge: {{ user_name }} ({{ employee_id }})</span>
+            <button type="button" id="btnTogglePush" onclick="toggleWebPushSubscription()" style="background:#075fce; color:#fff; border:none; font-size:11px; font-weight:700; padding:6px 12px; border-radius:6px; cursor:pointer;" title="Enable Chrome push notifications for alerts and emergencies">🔔 Enable Notifications</button>
             <a href="/logout" class="logout-btn">🚪 Logout</a>
         </div>
     </div>
@@ -588,7 +589,7 @@
                 <p>Review all system-wide operational alerts, delay updates, and emergency broadcasts.</p>
             </div>
             <div>
-                <button class="btn-action btn-ack" onclick="enablePushNotifications()">🔔 Enable Web Push</button>
+                <button class="btn-action btn-ack" id="btnTogglePushPane" onclick="toggleWebPushSubscription()">🔔 Enable Web Push</button>
                 <button class="btn-action btn-res" onclick="markAllNotificationsRead()">✓ Mark All Read</button>
             </div>
         </div>
@@ -1162,17 +1163,18 @@ async function markAllNotificationsRead() {
 }
 
 function enablePushNotifications() {
-    if (!('Notification' in window)) {
+    // Delegate to the real push-notifications.js requestPermission flow
+    if (window.toggleWebPushSubscription) {
+        window.toggleWebPushSubscription();
+    } else if (!('Notification' in window)) {
         alert("Browser notifications are not supported on this browser.");
-        return;
+    } else {
+        Notification.requestPermission().then(permission => {
+            if (permission !== 'granted') {
+                alert("Notification permission denied or dismissed. Please allow notifications in Chrome site settings.");
+            }
+        });
     }
-    Notification.requestPermission().then(permission => {
-        if (permission === 'granted') {
-            alert("✅ Browser notifications enabled for RIT Transport!");
-        } else {
-            alert("Notification permission denied or dismissed.");
-        }
-    });
 }
 
 document.addEventListener('DOMContentLoaded', () => {

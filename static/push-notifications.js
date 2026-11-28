@@ -60,50 +60,94 @@
         return null;
     }
 
-    async function registerServiceWorker() {
+    async function getActiveRegistration() {
         if (!("serviceWorker" in navigator) || !("Notification" in window)) {
             console.log("Service Worker or Notifications not supported in this browser.");
             return null;
         }
 
         try {
-            const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
-            swRegistration = reg;
-            console.log("RIT Transport Service Worker registered:", reg.scope);
+            if (!swRegistration) {
+                swRegistration = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+                console.log("RIT Transport Service Worker registered:", swRegistration.scope);
+            }
+            // Await ready state so service worker is actively controlling and ready for PushManager
+            const readyReg = await navigator.serviceWorker.ready;
+            swRegistration = readyReg;
 
             // Listen for messages from the service worker (e.g. background push received)
-            navigator.serviceWorker.addEventListener("message", (event) => {
-                if (event.data && event.data.type === "RIT_PUSH_RECEIVED") {
-                    console.log("Background push received via Service Worker:", event.data.payload);
-                    if (event.data.payload && event.data.payload.id) {
-                        addShownId(event.data.payload.id);
+            if (!window._ritSwMessageListenerAttached) {
+                navigator.serviceWorker.addEventListener("message", (event) => {
+                    if (event.data && event.data.type === "RIT_PUSH_RECEIVED") {
+                        console.log("Background push received via Service Worker:", event.data.payload);
+                        if (event.data.payload && event.data.payload.id) {
+                            addShownId(event.data.payload.id);
+                        }
                     }
-                }
-            });
+                });
+                window._ritSwMessageListenerAttached = true;
+            }
 
-            return reg;
+            return readyReg;
         } catch (err) {
-            console.warn("Service Worker registration failed:", err);
-            return null;
+            console.warn("Service Worker registration/ready failed:", err);
+            return swRegistration;
         }
     }
 
     async function ensurePushSubscription() {
-        if (!swRegistration || !("pushManager" in swRegistration) || Notification.permission !== "granted") {
+        if (Notification.permission !== "granted") {
+            return null;
+        }
+
+        const reg = await getActiveRegistration();
+        if (!reg || !("pushManager" in reg)) {
             return null;
         }
 
         try {
-            let subscription = await swRegistration.pushManager.getSubscription();
-            if (!subscription) {
-                const vapidKey = await getVapidPublicKey();
-                if (vapidKey) {
-                    subscription = await swRegistration.pushManager.subscribe({
-                        userVisibleOnly: true,
-                        applicationServerKey: urlB64ToUint8Array(vapidKey)
-                    });
-                    console.log("New Chrome PushManager subscription created.");
+            const vapidKey = await getVapidPublicKey();
+            if (!vapidKey) {
+                console.warn("VAPID public key unavailable from server.");
+                return null;
+            }
+            const expectedAppServerKey = urlB64ToUint8Array(vapidKey);
+
+            let subscription = await reg.pushManager.getSubscription();
+            let needNewSub = !subscription;
+
+            // Check if existing subscription is a dummy mock or has mismatched VAPID key
+            if (subscription) {
+                const ep = subscription.endpoint || "";
+                if (ep.includes("dummy") || ep.includes("rit-push-")) {
+                    console.log("Found dummy push subscription; unsubscribing and renewing...");
+                    try { await subscription.unsubscribe(); } catch (e) {}
+                    needNewSub = true;
+                } else if (subscription.options && subscription.options.applicationServerKey) {
+                    const currentKeyBytes = new Uint8Array(subscription.options.applicationServerKey);
+                    let keysMatch = currentKeyBytes.length === expectedAppServerKey.length;
+                    if (keysMatch) {
+                        for (let i = 0; i < currentKeyBytes.length; i++) {
+                            if (currentKeyBytes[i] !== expectedAppServerKey[i]) {
+                                keysMatch = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!keysMatch) {
+                        console.log("Existing subscription applicationServerKey differs from server VAPID key; renewing...");
+                        try { await subscription.unsubscribe(); } catch (e) {}
+                        needNewSub = true;
+                    }
                 }
+            }
+
+            if (needNewSub) {
+                subscription = await reg.pushManager.subscribe({
+                    userVisibleOnly: true,
+                    applicationServerKey: expectedAppServerKey
+                });
+                console.log("Fresh Chrome PushManager subscription created successfully.");
             }
 
             if (subscription) {
@@ -169,8 +213,13 @@
     }
 
     function updateNotificationUiState(perm) {
-        const btn = document.getElementById("btnTogglePush");
-        if (btn) {
+        const btns = [
+            document.getElementById("btnTogglePush"),
+            document.getElementById("btnTogglePushTopbar"),
+            document.getElementById("btnTogglePushPane")
+        ].filter(Boolean);
+
+        btns.forEach(btn => {
             if (perm === "granted") {
                 btn.textContent = "🔔 Notifications Active ✓";
                 btn.style.background = "#16a34a";
@@ -186,7 +235,7 @@
                 btn.style.background = "#075fce";
                 btn.style.color = "#ffffff";
             }
-        }
+        });
     }
 
     async function showLocalChromeNotification(notif) {
@@ -236,9 +285,10 @@
             vibrate: [200, 100, 200]
         };
 
-        if (swRegistration && swRegistration.showNotification) {
+        const reg = await getActiveRegistration();
+        if (reg && reg.showNotification) {
             try {
-                await swRegistration.showNotification(title, options);
+                await reg.showNotification(title, options);
                 return;
             } catch (e) {}
         }
@@ -292,7 +342,7 @@
     window.toggleWebPushSubscription = requestNotificationPermission;
 
     document.addEventListener("DOMContentLoaded", async () => {
-        await registerServiceWorker();
+        await getActiveRegistration();
         if ("Notification" in window) {
             updateNotificationUiState(Notification.permission);
             if (Notification.permission === "granted") {

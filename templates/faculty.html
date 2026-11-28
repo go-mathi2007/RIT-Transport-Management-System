@@ -1209,38 +1209,6 @@ async function markSingleNotificationRead(id) {
     }
 }
 
-async function toggleWebPushSubscription() {
-    if (!("Notification" in window)) {
-        alert("Web Push Notifications are not supported by this browser.");
-        return;
-    }
-    const perm = await Notification.requestPermission();
-    if (perm !== "granted") {
-        alert("Push notifications were denied. Please enable notifications in your browser settings.");
-        return;
-    }
-
-    try {
-        const dummySub = {
-            endpoint: "https://fcm.googleapis.com/fcm/send/rit-push-" + Date.now(),
-            keys: { p256dh: "dummy_p256dh_key", auth: "dummy_auth_key" }
-        };
-        const res = await fetch("/api/push/subscribe", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(dummySub)
-        });
-        const data = await res.json();
-        if (data.success) {
-            document.getElementById("btnTogglePush").textContent = "Push Enabled ✓";
-            document.getElementById("btnTogglePush").style.background = "#16a34a";
-            alert("Web Push Notifications enabled! You will receive critical delay and bus alerts.");
-        }
-    } catch (e) {
-        alert("Network error enabling push notifications.");
-    }
-}
-
 function escapeHtml(val) {
     return String(val == null ? "" : val).replace(/[&<>'"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[c]));
 }

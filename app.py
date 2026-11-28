@@ -767,7 +767,12 @@ def dispatch_web_push_notification(recipient_user_ids, alert_type, title, messag
                 return
 
             claim_email = os.getenv("VAPID_CLAIM_EMAIL") or os.getenv("MAIL_DEFAULT_SENDER") or os.getenv("GMAIL_USER") or "admin@ritchennai.edu.in"
-            claims = {"sub": f"mailto:{claim_email}"}
+            # Guard: avoid double mailto: prefix if env var already includes the scheme
+            if claim_email.startswith(("mailto:", "https:")):
+                sub_claim = claim_email
+            else:
+                sub_claim = f"mailto:{claim_email}"
+            claims = {"sub": sub_claim}
 
             meta = dict(metadata or {})
             target_url = meta.get("url")
@@ -805,6 +810,8 @@ def dispatch_web_push_notification(recipient_user_ids, alert_type, title, messag
             if not uids:
                 return
 
+            app.logger.info(f"WebPush dispatch started: alert_type={alert_type}, target_user_ids={len(uids)}")
+
             placeholders = ",".join("?" for _ in uids)
             conn = get_connection()
             try:
@@ -816,7 +823,10 @@ def dispatch_web_push_notification(recipient_user_ids, alert_type, title, messag
             finally:
                 conn.close()
 
+            app.logger.info(f"WebPush dispatch: found {len(subs)} active subscription(s) for {len(uids)} user(s)")
+
             if not subs:
+                app.logger.info(f"WebPush dispatch: no active subscriptions found for alert_type={alert_type}")
                 return
 
             try:
@@ -837,9 +847,22 @@ def dispatch_web_push_notification(recipient_user_ids, alert_type, title, messag
                     continue
 
                 endpoint = info["endpoint"]
+                # Skip dummy/mock endpoints that could not be real Chrome push subscriptions
+                if "dummy" in endpoint or "rit-push-" in endpoint:
+                    app.logger.warning(f"WebPush sub {sub_id}: Skipping invalid dummy endpoint (not a real Chrome push subscription).")
+                    continue
+
                 if endpoint in seen_endpoints:
                     continue
                 seen_endpoints.add(endpoint)
+
+                ep_prefix = endpoint[:60] + "..." if len(endpoint) > 60 else endpoint
+                p256dh = info.get("keys", {}).get("p256dh", "")
+                # Skip subscriptions with known legacy dummy placeholder keys that cannot be delivered
+                _LEGACY_DUMMY_P256DH = {"dummy_p256dh_key", "dummy-p256dh"}
+                if not p256dh or p256dh in _LEGACY_DUMMY_P256DH:
+                    app.logger.warning(f"WebPush sub {sub_id}: Skipping subscription with invalid/dummy p256dh key (endpoint prefix: {ep_prefix}).")
+                    continue
 
                 try:
                     pywebpush.webpush(
@@ -850,14 +873,19 @@ def dispatch_web_push_notification(recipient_user_ids, alert_type, title, messag
                         timeout=8
                     )
                     delivered_ids.append(sub_id)
+                    app.logger.info(f"WebPush sub {sub_id}: DELIVERED (endpoint prefix: {ep_prefix})")
                 except pywebpush.WebPushException as ex:
                     # 404 or 410 indicates subscription was revoked or expired on device
                     if ex.response is not None and ex.response.status_code in (404, 410):
                         expired_ids.append(sub_id)
+                        app.logger.info(f"WebPush sub {sub_id}: EXPIRED (HTTP {ex.response.status_code}, endpoint prefix: {ep_prefix})")
                     else:
-                        app.logger.warning(f"WebPush delivery warning for subscription {sub_id}: {ex}")
+                        status_code = ex.response.status_code if ex.response else "N/A"
+                        app.logger.warning(f"WebPush sub {sub_id}: DELIVERY_ERROR HTTP {status_code} (endpoint prefix: {ep_prefix}): {ex}")
                 except Exception as ex:
-                    app.logger.warning(f"WebPush delivery error for subscription {sub_id}: {ex}")
+                    app.logger.warning(f"WebPush sub {sub_id}: DELIVERY_ERROR (endpoint prefix: {ep_prefix}): {type(ex).__name__}: {ex}")
+
+            app.logger.info(f"WebPush dispatch complete: delivered={len(delivered_ids)}, expired={len(expired_ids)}, skipped_endpoints={len(seen_endpoints)-len(delivered_ids)-len(expired_ids)}")
 
             if expired_ids or delivered_ids:
                 update_conn = get_connection()
@@ -4649,11 +4677,25 @@ def push_subscribe():
 
     info = extract_push_subscription_info(data)
     if not info or not info.get("endpoint"):
+        app.logger.warning(f"WebPush subscribe: rejected invalid payload from user_id={user_id}, role={role}")
         return jsonify({"success": False, "message": "Invalid subscription payload."}), 400
 
     endpoint = info["endpoint"]
     p256dh = info["keys"].get("p256dh") or ""
     auth = info["keys"].get("auth") or ""
+
+    # Reject subscriptions that come from the legacy inline dummy mock function.
+    # These are identified by the specific fake endpoint pattern used in the old inline template code.
+    # Dispatch will additionally skip any subscription where pywebpush raises WebPushException on invalid p256dh.
+    _DUMMY_ENDPOINT_MARKERS = ("rit-push-",)
+    _DUMMY_P256DH_VALUES = ("dummy_p256dh_key", "dummy_auth_key")
+    endpoint_is_dummy = any(m in endpoint for m in _DUMMY_ENDPOINT_MARKERS)
+    p256dh_is_dummy = p256dh in _DUMMY_P256DH_VALUES
+    if endpoint_is_dummy or p256dh_is_dummy:
+        app.logger.warning(f"WebPush subscribe: rejected legacy dummy/mock subscription from user_id={user_id}, role={role} (fake endpoint or dummy_p256dh_key)")
+        return jsonify({"success": False, "message": "Invalid subscription: real Chrome PushManager subscription required."}), 400
+
+    ep_prefix = endpoint[:60] + "..." if len(endpoint) > 60 else endpoint
     device_info = data.get("userAgent") or request.headers.get("User-Agent") or ""
     sub_json = json.dumps(data)
     now_str = get_kolkata_str()
@@ -4670,11 +4712,13 @@ def push_subscribe():
                     device_info = ?, is_active = 1, updated_at = ?
                 WHERE id = ?
             """, (target_user_id, target_role, p256dh, auth, sub_json, device_info, now_str, existing["id"]))
+            app.logger.info(f"WebPush subscribe: UPDATED sub id={existing['id']} for user_id={target_user_id}, role={target_role} (endpoint prefix: {ep_prefix})")
         else:
             conn.execute("""
                 INSERT INTO web_push_subscriptions (user_id, role, endpoint, p256dh, auth, subscription_json, device_info, is_active, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
             """, (user_id, role, endpoint, p256dh, auth, sub_json, device_info, now_str, now_str))
+            app.logger.info(f"WebPush subscribe: INSERTED new sub for user_id={user_id}, role={role} (endpoint prefix: {ep_prefix})")
         conn.commit()
     finally:
         conn.close()
