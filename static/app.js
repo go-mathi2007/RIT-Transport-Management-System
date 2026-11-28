@@ -15,6 +15,24 @@ function renderMorningBuses(buses) {
         return;
     }
     container.innerHTML = buses.map(function(b) {
+        let capacityHtml = "";
+        if (b.capacity !== undefined) {
+            const isFull = b.is_full || (b.available_seats !== undefined && b.available_seats <= 0);
+            const avail = b.available_seats !== undefined ? b.available_seats : Math.max(0, b.capacity - (b.total_occupancy || 0));
+            capacityHtml = `
+                <div style="margin-top:10px; padding:10px 12px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                    <div style="font-size:12px; color:#334155;">
+                        💺 <strong>Capacity:</strong> ${b.capacity} &bull; 
+                        <strong>Occupied:</strong> ${b.total_occupancy || 0} &bull; 
+                        <strong>Available Seats:</strong> <strong style="color:${isFull ? '#dc2626' : '#16a34a'};">${avail}</strong>
+                    </div>
+                    <span class="time-badge" style="background:${isFull ? '#fee2e2' : '#dcfce7'}; color:${isFull ? '#b91c1c' : '#15803d'}; font-weight:800; font-size:11px;">
+                        ${isFull ? '🚨 BUS FULL' : '✅ ' + avail + ' SEATS LEFT'}
+                    </span>
+                </div>
+            `;
+        }
+
         return `
             <div class="route-card">
                 <div class="route-card-header">
@@ -26,7 +44,8 @@ function renderMorningBuses(buses) {
                 </div>
                 <div class="route-details">
                     <p>🛣️ <strong>Route:</strong> ${escapeHTML(b.route_name || "---")}</p>
-                    <p style="margin-top:8px;">📍 <strong>Morning Boarding Points & Timings:</strong></p>
+                    ${capacityHtml}
+                    <p style="margin-top:10px;">📍 <strong>Morning Boarding Points & Timings:</strong></p>
                     <div style="margin-top:8px; display:flex; flex-wrap:wrap; gap:8px;">
                         ${b.stops && b.stops.length > 0 ? b.stops.map(function(s) {
                             return `<span style="background:#f1f5f9; border:1px solid #e2e8f0; padding:5px 10px; border-radius:6px; font-size:12px; color:#1e293b;">
@@ -66,6 +85,23 @@ function renderReturnBuses(buses) {
         const card = document.createElement("div");
         card.className = "route-card";
         const departure = bus.departure_time || window.defaultReturnTimeStr || "3:50 PM";
+        let capacityHtml = "";
+        if (bus.capacity !== undefined) {
+            const isFull = bus.is_full || (bus.available_seats !== undefined && bus.available_seats <= 0);
+            const avail = bus.available_seats !== undefined ? bus.available_seats : Math.max(0, bus.capacity - (bus.total_occupancy || 0));
+            capacityHtml = `
+                <div style="margin-top:10px; padding:10px 12px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                    <div style="font-size:12px; color:#334155;">
+                        💺 <strong>Capacity:</strong> ${bus.capacity} &bull; 
+                        <strong>Occupied:</strong> ${bus.total_occupancy || 0} &bull; 
+                        <strong>Available Seats:</strong> <strong style="color:${isFull ? '#dc2626' : '#16a34a'};">${avail}</strong>
+                    </div>
+                    <span class="time-badge" style="background:${isFull ? '#fee2e2' : '#dcfce7'}; color:${isFull ? '#b91c1c' : '#15803d'}; font-weight:800; font-size:11px;">
+                        ${isFull ? '🚨 BUS FULL' : '✅ ' + avail + ' SEATS LEFT'}
+                    </span>
+                </div>
+            `;
+        }
         card.innerHTML = `
             <div class="route-card-header">
                 <div>
@@ -77,6 +113,7 @@ function renderReturnBuses(buses) {
             <div class="route-details">
                 <p>🛣️ <strong>Route:</strong> ${escapeHTML(bus.route_name || "---")}</p>
                 <p>🕐 <strong>Departure:</strong> <span class="highlight">${escapeHTML(departure)}</span></p>
+                ${capacityHtml}
             </div>
         `;
         container.appendChild(card);

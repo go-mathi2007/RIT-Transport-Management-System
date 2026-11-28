@@ -273,6 +273,23 @@ def reverse_geocode_coordinates(lat, lon):
 
     return "Location name unavailable"
 
+
+@app.route("/api/reverse-geocode")
+def api_reverse_geocode():
+    """
+    Reverse geocodes coordinates to an approximate location name/address.
+    Utilizes server-side caching and throttling to prevent external API limits.
+    """
+    try:
+        lat = float(request.args.get("lat", 0))
+        lng = float(request.args.get("lng", 0))
+        if not (-90.0 <= lat <= 90.0) or not (-180.0 <= lng <= 180.0) or (abs(lat) < 0.0001 and abs(lng) < 0.0001):
+            return jsonify({"success": False, "location_name": "Location unavailable"}), 400
+        location_name = reverse_geocode_coordinates(lat, lng)
+        return jsonify({"success": True, "location_name": location_name})
+    except Exception:
+        return jsonify({"success": False, "location_name": "Location unavailable"}), 400
+
 def get_kolkata_now():
     """Returns current datetime in Asia/Kolkata timezone."""
     try:
@@ -293,6 +310,67 @@ def get_now_time_str():
 def get_current_service_type():
     """Determines whether current time is Morning or Return service (cutoff: 1:00 PM)."""
     return "MORNING" if get_kolkata_now().hour < 13 else "RETURN"
+
+def get_kolkata_str(fmt="%d-%m-%Y %I:%M:%S %p"):
+    """Returns current timestamp string in Asia/Kolkata timezone."""
+    return get_kolkata_now().strftime(fmt)
+
+def get_bus_active_member_count(bus_id, connection=None):
+    """
+    Authoritative count of active registered passengers assigned to a bus.
+    Counts only active, valid registered students and faculty.
+    """
+    close_conn = False
+    if connection is None:
+        connection = get_connection()
+        close_conn = True
+    try:
+        row = connection.execute("""
+            SELECT COUNT(*) as c
+            FROM users
+            WHERE bus_id = ?
+              AND is_active = 1
+              AND (lifecycle_status = 'ACTIVE' OR lifecycle_status IS NULL)
+              AND role IN ('student', 'faculty')
+        """, (bus_id,)).fetchone()
+        return row["c"] if row else 0
+    finally:
+        if close_conn:
+            connection.close()
+
+def check_and_alert_full_bus(bus_id, connection=None):
+    """
+    Checks if a bus has reached capacity and sends a BUS_FULL alert to Transport Incharge.
+    Deduplicates per bus per day.
+    """
+    close_conn = False
+    if connection is None:
+        connection = get_connection()
+        close_conn = True
+    try:
+        bus = connection.execute("SELECT id, bus_number, route_name, COALESCE(capacity, 50) as capacity FROM buses WHERE id = ?", (bus_id,)).fetchone()
+        if not bus:
+            return
+        active_members = get_bus_active_member_count(bus["id"], connection)
+        if active_members >= bus["capacity"]:
+            today_str = get_today_date_str()
+            existing = connection.execute("""
+                SELECT id FROM app_notifications
+                WHERE bus_id = ? AND alert_type = 'BUS_FULL' AND created_at LIKE ? || '%'
+                LIMIT 1
+            """, (bus["id"], today_str)).fetchone()
+            if not existing:
+                broadcast_operational_notification(
+                    alert_type="BUS_FULL",
+                    title=f"🚨 Bus {bus['bus_number']} is FULL",
+                    message=f"Bus {bus['bus_number']} is FULL. All {bus['capacity']} seats are occupied ({active_members} registered members).",
+                    bus_id=bus["id"],
+                    metadata={"bus_number": bus["bus_number"], "capacity": bus["capacity"], "active_members": active_members}
+                )
+    finally:
+        if close_conn:
+            connection.close()
+
 
 # Official RIT Programmes (https://ritchennai.org/)
 DEPARTMENTS = [
@@ -417,6 +495,74 @@ def get_bus_boarded_count(bus_id=None, travel_date=None, service_type=None):
     return count
 
 
+def get_bus_visitor_count(bus_id=None, travel_date=None, service_type=None, visitor_type=None):
+    """
+    Counts valid visitor boardings on a specific bus or fleet-wide.
+    - bus_id: specific bus ID (or None for fleet-wide total)
+    - travel_date: e.g. '28-11-2026' (defaults to today's Asia/Kolkata date)
+    - service_type: 'MORNING' or 'RETURN' (or None / 'ALL' for combined)
+    - visitor_type: 'parent' or 'student' (or None for all visitors)
+    """
+    if not travel_date:
+        travel_date = get_today_date_str()
+    conn = get_connection()
+    try:
+        query = "SELECT COUNT(id) as c FROM visitor_attendance WHERE travel_date = ? AND status = 'BOARDED'"
+        params = [travel_date]
+        if bus_id:
+            query += " AND bus_id = ?"
+            params.append(bus_id)
+        if service_type and str(service_type).strip().upper() not in ["ALL", ""]:
+            query += " AND UPPER(service_type) = ?"
+            params.append(str(service_type).strip().upper())
+        if visitor_type and str(visitor_type).strip():
+            query += " AND LOWER(visitor_type) = ?"
+            params.append(str(visitor_type).strip().lower())
+        count = conn.execute(query, params).fetchone()["c"]
+        return count
+    except Exception:
+        return 0
+    finally:
+        conn.close()
+
+
+def get_bus_seat_capacity_and_occupancy(bus_id, travel_date=None, service_type=None):
+    """
+    Consistent capacity and seat availability calculation:
+    Available Seats = Bus Capacity - Registered Active Passenger Occupancy - Active Visitor Occupancy
+    Avoids double-counting and maintains strict separation between registered member counts and visitors.
+    """
+    if not travel_date:
+        travel_date = get_today_date_str()
+    conn = get_connection()
+    bus = conn.execute("SELECT id, bus_number, route_name, COALESCE(capacity, 50) as capacity FROM buses WHERE id = ?", (bus_id,)).fetchone()
+    conn.close()
+    if not bus:
+        return None
+
+    capacity = bus["capacity"]
+    registered_occ = get_bus_boarded_count(bus_id, travel_date, service_type)
+    parent_visitors = get_bus_visitor_count(bus_id, travel_date, service_type, "parent")
+    student_visitors = get_bus_visitor_count(bus_id, travel_date, service_type, "student")
+    total_visitors = parent_visitors + student_visitors
+    total_occupancy = registered_occ + total_visitors
+    available_seats = max(0, capacity - total_occupancy)
+
+    return {
+        "bus_id": bus["id"],
+        "bus_number": bus["bus_number"],
+        "route_name": bus["route_name"],
+        "capacity": capacity,
+        "registered_occupancy": registered_occ,
+        "parent_visitors": parent_visitors,
+        "student_visitors": student_visitors,
+        "total_visitors": total_visitors,
+        "total_occupancy": total_occupancy,
+        "available_seats": available_seats,
+        "is_full": available_seats <= 0
+    }
+
+
 # ============================================================
 # DATABASE SETUP & MIGRATION
 # ============================================================
@@ -516,6 +662,65 @@ def _start_lifecycle_daemon():
 
 _start_lifecycle_daemon()
 
+def _apply_turso_safe_additive_migrations():
+    """
+    Safe, additive-only migrations for Turso production database.
+    Only creates new tables or adds new columns if they do not already exist.
+    Never alters, drops, or truncates existing data or tables.
+    """
+    conn = get_connection()
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS visitor_attendance (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bus_id INTEGER NOT NULL,
+                visitor_name TEXT NOT NULL,
+                visitor_type TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'visitor',
+                boarding_time TEXT NOT NULL,
+                travel_date TEXT NOT NULL,
+                service_type TEXT NOT NULL DEFAULT 'MORNING',
+                status TEXT NOT NULL DEFAULT 'BOARDED',
+                device_token TEXT
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_visitor_att_bus ON visitor_attendance(bus_id, travel_date, service_type)")
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS admin_audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                admin_id INTEGER,
+                action TEXT NOT NULL,
+                details TEXT,
+                ip_address TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS registration_otps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL,
+                otp_hash TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                is_used INTEGER NOT NULL DEFAULT 0,
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_reg_otps_email ON registration_otps(email)")
+
+        pwr_cols = [r[1] for r in conn.execute("PRAGMA table_info(password_reset_otps)").fetchall()]
+        if "reset_token_hash" not in pwr_cols:
+            conn.execute("ALTER TABLE password_reset_otps ADD COLUMN reset_token_hash TEXT")
+        if "status" not in pwr_cols:
+            conn.execute("ALTER TABLE password_reset_otps ADD COLUMN status TEXT DEFAULT 'PENDING'")
+    except Exception as e:
+        print(f"Turso additive migration notice: {e}")
+    finally:
+        conn.close()
+
+
 def setup_database():
     """
     Initialize the local SQLite database schema and apply incremental migrations.
@@ -527,6 +732,11 @@ def setup_database():
     """
     if _USE_TURSO:
         # Turso: schema already in place from Phase 1 migration.
+        # Run safe additive migrations for newly introduced features (non-destructive)
+        try:
+            _apply_turso_safe_additive_migrations()
+        except Exception as _m_err:
+            print(f"Warning: Turso additive migration check: {_m_err}")
         # Only run the lifecycle check (read + conditional update — safe).
         check_student_batch_lifecycle()
         return
@@ -723,6 +933,8 @@ def setup_database():
             user_id INTEGER,
             contact TEXT NOT NULL,
             otp_hash TEXT NOT NULL,
+            reset_token_hash TEXT,
+            status TEXT DEFAULT 'PENDING',
             attempts INTEGER NOT NULL DEFAULT 0,
             is_used INTEGER NOT NULL DEFAULT 0,
             expires_at TEXT NOT NULL,
@@ -730,6 +942,56 @@ def setup_database():
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         )
     """)
+    pwd_reset_cols = {row[1] for row in cursor.execute("PRAGMA table_info(password_reset_otps)").fetchall()}
+    if "reset_token_hash" not in pwd_reset_cols:
+        cursor.execute("ALTER TABLE password_reset_otps ADD COLUMN reset_token_hash TEXT")
+    if "status" not in pwd_reset_cols:
+        cursor.execute("ALTER TABLE password_reset_otps ADD COLUMN status TEXT DEFAULT 'PENDING'")
+
+    # 12C. VISITOR ATTENDANCE
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS visitor_attendance (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bus_id INTEGER NOT NULL,
+            visitor_name TEXT NOT NULL,
+            visitor_type TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'visitor',
+            boarding_time TEXT NOT NULL,
+            travel_date TEXT NOT NULL,
+            service_type TEXT NOT NULL DEFAULT 'MORNING',
+            status TEXT NOT NULL DEFAULT 'BOARDED',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            device_token TEXT,
+            FOREIGN KEY (bus_id) REFERENCES buses(id) ON DELETE CASCADE
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_visitor_att_bus ON visitor_attendance(bus_id, travel_date, service_type)")
+
+    # 12D. ADMIN AUDIT LOGS
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS admin_audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            admin_id INTEGER,
+            action TEXT NOT NULL,
+            details TEXT,
+            ip_address TEXT,
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    # 12B. REGISTRATION OTPS
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS registration_otps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT NOT NULL,
+            otp_hash TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            is_verified INTEGER NOT NULL DEFAULT 0,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_reg_otp_email ON registration_otps(email)")
 
     # 13. BUS LOCATIONS
     cursor.execute("""
@@ -860,7 +1122,7 @@ def setup_database():
             app.logger.error(f"Failed to auto-seed bus fleet: {e}")
 
     # Populate default configurations for all buses
-    now_str = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now_str = get_kolkata_str()
     all_buses = cursor.execute("SELECT id FROM buses").fetchall()
     for b in all_buses:
         cursor.execute("""
@@ -1442,6 +1704,106 @@ def send_otp_notification(contact, otp):
         return False, f"Failed to deliver OTP email: {msg_or_id}", True
 
 
+def send_password_reset_confirmation(contact, yes_url, no_url, otp=None):
+    """
+    Feature 2: Secure email-based identity confirmation flow for password reset.
+    Clearly asks: 'Are you trying to reset your BusMate account password?'
+    Provides:
+      - YES — Continue Password Reset (single-use, time-limited token link)
+      - NO — Cancel Request (invalidates the pending reset request)
+    Dispatches exclusively to the user's registered institutional email address.
+    """
+    provider_cfg = get_email_provider_config()
+
+    if not provider_cfg["is_configured"]:
+        return True, "Password reset confirmation link generated. Email provider is not configured in .env.", False
+
+    if not contact or "@" not in contact:
+        return False, "Invalid email address for password reset delivery.", True
+
+    subject = "Action Required: Confirm BusMate Password Reset Request"
+    text_body = (
+        f"Hello,\n\n"
+        f"Are you trying to reset your BusMate account password?\n\n"
+        f"We received a request to reset the password for your account ({contact}).\n\n"
+        f"If this was you, click YES to continue:\n"
+        f"    YES — Continue Password Reset: {yes_url}\n\n"
+        f"If you did NOT request this, click NO to cancel and keep your account secure:\n"
+        f"    NO — Cancel Request: {no_url}\n\n"
+        f"This confirmation link is valid for 15 minutes and can only be used once.\n"
+        f"Never share this link with anyone.\n\n"
+        f"Best regards,\n"
+        f"RIT Transport Team\n"
+        f"Rajalakshmi Institute of Technology, Chennai\n"
+    )
+
+    otp_block = f"""
+      <div style="background:#f1f5f9; border:1px solid #cbd5e1; border-radius:8px; text-align:center; padding:12px; margin:16px 0;">
+        <span style="font-size:12px; color:#64748b; font-weight:600;">Verification Code:</span>
+        <div style="font-size:24px; font-weight:800; letter-spacing:6px; color:#0f172a; font-family:monospace; margin-top:4px;">{otp}</div>
+      </div>
+    """ if otp else ""
+
+    html_body = f"""<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f8fafc; margin: 0; padding: 24px; color: #1e293b; }}
+    .card {{ max-width: 540px; margin: 0 auto; background: #ffffff; border-radius: 14px; border: 1px solid #e2e8f0; overflow: hidden; box-shadow: 0 4px 16px rgba(0,0,0,0.06); }}
+    .header {{ background: #082d5c; padding: 24px 32px; text-align: center; }}
+    .header h1 {{ color: #ffffff; margin: 0; font-size: 20px; font-weight: 800; }}
+    .header p {{ color: #93c5fd; margin: 4px 0 0 0; font-size: 13px; font-weight: 500; }}
+    .content {{ padding: 32px; }}
+    .btn-yes {{ display: block; text-align: center; background: #16a34a; color: #ffffff !important; padding: 14px 20px; border-radius: 8px; font-weight: 700; font-size: 15px; text-decoration: none; margin-bottom: 12px; }}
+    .btn-no {{ display: block; text-align: center; background: #f1f5f9; color: #475569 !important; border: 1px solid #cbd5e1; padding: 12px 20px; border-radius: 8px; font-weight: 600; font-size: 14px; text-decoration: none; }}
+    .notice {{ font-size: 12px; color: #64748b; line-height: 1.6; border-top: 1px solid #e2e8f0; padding-top: 16px; margin-top: 20px; }}
+    .footer {{ padding: 18px 32px; background: #f8fafc; border-top: 1px solid #e2e8f0; text-align: center; font-size: 12px; color: #94a3b8; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="header">
+      <h1>RIT Transport Management</h1>
+      <p>Rajalakshmi Institute of Technology</p>
+    </div>
+    <div class="content">
+      <p style="font-size: 16px; font-weight: 700; margin-top: 0; color: #082d5c;">
+        Are you trying to reset your BusMate account password?
+      </p>
+      <p style="font-size: 14px; line-height: 1.5; color: #334155;">
+        We received a password reset request for your registered account: <strong>{contact}</strong>. Please confirm your request below:
+      </p>
+      
+      <div style="margin: 24px 0;">
+        <a href="{yes_url}" class="btn-yes" style="display:block; text-align:center; background:#16a34a; color:#ffffff; padding:14px 20px; border-radius:8px; font-weight:700; font-size:15px; text-decoration:none; margin-bottom:12px;">
+          ✅ YES — Continue Password Reset
+        </a>
+        <a href="{no_url}" class="btn-no" style="display:block; text-align:center; background:#f1f5f9; color:#475569; border:1px solid #cbd5e1; padding:12px 20px; border-radius:8px; font-weight:600; font-size:14px; text-decoration:none;">
+          ❌ NO — Cancel Request
+        </a>
+      </div>
+
+      {otp_block}
+
+      <div class="notice">
+        <strong>Security Notice:</strong> This confirmation link expires in 15 minutes and can only be used once. If you did not initiate this request, click <strong>NO — Cancel Request</strong> to invalidate it immediately. RIT Transport will never ask you for your password.
+      </div>
+    </div>
+    <div class="footer">
+      &copy; 2026 Rajalakshmi Institute of Technology &bull; Transport Department
+    </div>
+  </div>
+</body>
+</html>"""
+
+    ok, msg_or_id, provider_name = send_transactional_email(contact, subject, text_body, html_body)
+    if ok:
+        return True, "Confirmation email has been sent to your registered address.", True
+    else:
+        return False, f"Failed to deliver reset email: {msg_or_id}", True
+
+
 def send_notice_email_distribution(notice_id, title, message_content, priority, created_at, attachment_path=None, attachment_filename=None, target_audience="ALL"):
     """
     Broadcast notice email to all active, registered Students and Faculty.
@@ -1551,7 +1913,7 @@ def send_notice_email_distribution(notice_id, title, message_content, priority, 
 
     sent_count = 0
     failed_count = 0
-    now_ts = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now_ts = get_kolkata_str()
 
     escaped_title = html_escape(title)
     escaped_message = html_escape(message_content).replace("\n", "<br>")
@@ -1903,7 +2265,7 @@ def broadcast_operational_notification(alert_type, title, message, bus_id=None, 
     """
     conn = get_connection()
     try:
-        now_str = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+        now_str = get_kolkata_str()
         meta_json = json.dumps(metadata or {})
         recipients = []
 
@@ -1921,7 +2283,7 @@ def broadcast_operational_notification(alert_type, title, message, bus_id=None, 
             recipients.append((inc["id"], "transport_incharge", bus_id))
 
         # 3. Affected bus passengers (students & faculty) if bus_id provided
-        if bus_id and alert_type in ["BUS_DELAY", "ETA_DELAY", "SCHEDULE_CHANGE", "BUS_FULL"]:
+        if bus_id and alert_type in ["BUS_DELAY", "ETA_DELAY", "SCHEDULE_CHANGE", "BUS_FULL", "EMERGENCY_SOS"]:
             passengers = conn.execute("""
                 SELECT id, role FROM users
                 WHERE bus_id = ? AND role IN ('student', 'faculty') AND is_active = 1
@@ -1937,6 +2299,41 @@ def broadcast_operational_notification(alert_type, title, message, bus_id=None, 
             """, (bus_id,)).fetchone()
             if driver_row:
                 recipients.append((None, "driver", bus_id))
+
+        # 5. Admin Notice: broadcast to active students and/or faculty based on target_audience
+        if alert_type == "ADMIN_NOTICE":
+            target = (metadata or {}).get("target_audience", "ALL").upper()
+            role_filter = []
+            if target in ("ALL", "STUDENTS"):
+                role_filter.append("student")
+            if target in ("ALL", "FACULTY"):
+                role_filter.append("faculty")
+            if target in ("ALL", "STAFF"):
+                role_filter.append("transport_incharge")
+
+            if role_filter:
+                placeholders = ",".join("?" for _ in role_filter)
+                target_users = conn.execute(f"""
+                    SELECT id, role, bus_id FROM users
+                    WHERE role IN ({placeholders}) AND is_active = 1
+                """, role_filter).fetchall()
+                for u in target_users:
+                    recipients.append((u["id"], u["role"], u["bus_id"]))
+
+        # Populate url and bus_number in metadata if missing
+        meta = dict(metadata or {})
+        if bus_id and "bus_number" not in meta:
+            b_row = conn.execute("SELECT bus_number FROM buses WHERE id = ?", (bus_id,)).fetchone()
+            if b_row:
+                meta["bus_number"] = b_row["bus_number"]
+        if "url" not in meta:
+            if alert_type == "ADMIN_NOTICE":
+                target = meta.get("target_audience", "ALL").upper()
+                meta["url"] = "/faculty#notices" if target == "FACULTY" else "/student#notices"
+            elif alert_type in ["BUS_DELAY", "ETA_DELAY", "SCHEDULE_CHANGE", "BUS_FULL", "EMERGENCY_SOS"]:
+                b_num = meta.get("bus_number")
+                meta["url"] = f"/live-map?bus={b_num}" if b_num else "/live-map"
+        meta_json = json.dumps(meta)
 
         # Deduplicate and insert
         seen = set()
@@ -2216,7 +2613,7 @@ def admin_add_transport_incharge():
 
     salt = secrets.token_bytes(16)
     pwd_hash = hash_password(password, salt)
-    now_str = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now_str = get_kolkata_str()
 
     cursor = conn.cursor()
     cursor.execute("""
@@ -2253,7 +2650,7 @@ def admin_edit_transport_incharge(incharge_id):
         conn.close()
         return jsonify({"success": False, "message": "Transport Incharge not found."}), 404
 
-    now_str = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now_str = get_kolkata_str()
 
     if name:
         conn.execute("UPDATE users SET name = ?, updated_at = ? WHERE id = ?", (name, now_str, incharge_id))
@@ -2288,7 +2685,7 @@ def admin_toggle_transport_incharge_status(incharge_id):
 
     new_status = 0 if target["is_active"] == 1 else 1
     new_lifecycle = "ACTIVE" if new_status == 1 else "DEACTIVATED"
-    now_str = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now_str = get_kolkata_str()
 
     conn.execute("""
         UPDATE users
@@ -2511,16 +2908,9 @@ def incharge_dashboard_summary():
         delayed_params.append(filter_date)
     delayed_buses = conn.execute(delayed_query, delayed_params).fetchone()["c"]
 
-    # Full buses: count buses where total boarded >= capacity for selected date
-    full_buses_rows = conn.execute("""
-        SELECT b.id, COALESCE(b.capacity, 50) as capacity, COUNT(qa.id) as boarded
-        FROM buses b
-        JOIN qr_attendance qa ON b.id = qa.bus_id AND qa.travel_date = ?
-        JOIN users u ON qa.user_id = u.id
-        GROUP BY b.id
-        HAVING boarded >= capacity
-    """, (filter_date,)).fetchall()
-    full_buses = len(full_buses_rows)
+    # Full buses: count buses where active registered members >= capacity
+    all_buses_for_full = conn.execute("SELECT id, COALESCE(capacity, 50) as capacity FROM buses").fetchall()
+    full_buses = sum(1 for b in all_buses_for_full if get_bus_active_member_count(b["id"], conn) >= b["capacity"])
 
     active_drivers = conn.execute("SELECT COUNT(*) as c FROM drivers WHERE is_active = 1 AND assigned_bus_id IS NOT NULL").fetchone()["c"]
     total_boarded_today = get_bus_boarded_count(None, filter_date)
@@ -2731,8 +3121,8 @@ def driver_scan_qr():
             "message": f"Wrong Bus! Passenger {passenger['name']} ({passenger['register_number']}) is assigned to Bus {assigned_name}, not Bus {bus['bus_number']}."
         }), 400
 
-    today_str = datetime.now().strftime("%d-%m-%Y")
-    now_time = datetime.now().strftime("%I:%M %p")
+    today_str = get_today_date_str()
+    now_time = get_now_time_str()
 
     # Duplicate scan prevention
     existing_scan = conn.execute("""
@@ -2958,7 +3348,7 @@ def passenger_scan_bus_qr():
 
         # Case A: Scanned the SAME bus again -> Cancel attendance & archive to log
         if existing_scan["bus_id"] == bus["id"]:
-            cancelled_at = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+            cancelled_at = get_kolkata_str()
             cursor = conn.cursor()
             cursor.execute("""
                 INSERT INTO attendance_cancellation_logs (
@@ -3079,7 +3469,7 @@ def passenger_today_attendance():
         return jsonify({"success": False, "message": "Authentication required."}), 401
 
     conn = get_connection()
-    today_str = datetime.now().strftime("%d-%m-%Y")
+    today_str = get_today_date_str()
     records = conn.execute("""
         SELECT qa.id, qa.boarding_time, qa.travel_date, COALESCE(qa.service_type, 'MORNING') as service_type,
                qa.status, b.bus_number, b.route_name, COALESCE(s.stop_name, 'Registered Stop') as boarding_point
@@ -3102,15 +3492,15 @@ def passenger_today_attendance():
 def get_attendance_reports():
     """
     Detailed attendance reports:
-    - Admin: view all buses with date, bus, search, and service_type filters.
+    - Admin & Transport Incharge: view all buses with date, bus, search, and service_type filters.
+      Distinguishes: Student, Faculty, Parent Visitor, and Student Visitor attendance.
     - Driver: view attendance for their assigned bus only (today).
-    - Transport Incharge: Access restricted (403 - no detailed passenger attendance lists).
     """
     user_type = session.get("user_type")
     user_id = session.get("user_id")
 
-    if user_type not in ["admin", "driver"]:
-        return jsonify({"success": False, "message": "Detailed passenger attendance access restricted to Admin and Driver."}), 403
+    if user_type not in ["admin", "driver", "transport_incharge"]:
+        return jsonify({"success": False, "message": "Attendance access restricted to authorized personnel."}), 403
 
     conn = get_connection()
     date_param = normalize_date_param(request.args.get("date"))
@@ -3134,11 +3524,13 @@ def get_attendance_reports():
     search_filter = (request.args.get("search") or "").strip()
     service_filter = (request.args.get("service_type") or "").strip().upper()
 
+    # 1. Registered Student & Faculty Attendance
     query = """
         SELECT qa.id, qa.boarding_time, qa.travel_date, qa.status, COALESCE(qa.service_type, 'MORNING') as service_type,
                u.name as passenger_name, u.register_number, u.role, u.department,
                b.id as bus_id, b.bus_number, b.route_name,
-               COALESCE(s.stop_name, 'Campus Gate') as boarding_point
+               COALESCE(s.stop_name, 'Campus Gate') as boarding_point,
+               'registered' as category
         FROM qr_attendance qa
         JOIN users u ON qa.user_id = u.id
         JOIN buses b ON qa.bus_id = b.id
@@ -3154,6 +3546,15 @@ def get_attendance_reports():
     if permitted_bus_ids is not None:
         if not permitted_bus_ids:
             conn.close()
+            breakdown_empty = {
+                "student_attendance": 0,
+                "faculty_attendance": 0,
+                "parent_visitor_attendance": 0,
+                "student_visitor_attendance": 0,
+                "total_visitors": 0,
+                "total_registered": 0,
+                "total_overall": 0
+            }
             return jsonify({
                 "success": True,
                 "attendance": [],
@@ -3161,7 +3562,9 @@ def get_attendance_reports():
                 "total_morning_today": 0,
                 "total_evening_today": 0,
                 "capacity": bus_capacity,
-                "total_records": 0
+                "total_records": 0,
+                "counts": breakdown_empty,
+                "breakdown": breakdown_empty
             })
         placeholders = ",".join("?" for _ in permitted_bus_ids)
         query += f" AND qa.bus_id IN ({placeholders})"
@@ -3181,23 +3584,88 @@ def get_attendance_reports():
         params.extend([wildcard, wildcard, wildcard])
 
     query += " ORDER BY qa.id DESC"
-    rows = conn.execute(query, params).fetchall()
+    rows = [dict(r) for r in conn.execute(query, params).fetchall()]
+
+    # 2. Visitor Attendance (Parents and Student Visitors)
+    vis_query = """
+        SELECT va.id, va.boarding_time, va.travel_date, va.status, COALESCE(va.service_type, 'MORNING') as service_type,
+               va.visitor_name as passenger_name, 'VISITOR' as register_number,
+               (CASE WHEN lower(va.visitor_type) = 'parent' THEN 'Parent Visitor' ELSE 'Student Visitor' END) as role,
+               'Visitor' as department,
+               b.id as bus_id, b.bus_number, b.route_name,
+               'Bus Boarding Gate' as boarding_point,
+               'visitor' as category
+        FROM visitor_attendance va
+        JOIN buses b ON va.bus_id = b.id
+        WHERE va.status = 'BOARDED'
+    """
+    vis_params = []
+    if raw_date and raw_date.upper() != "ALL":
+        vis_query += " AND va.travel_date = ?"
+        vis_params.append(raw_date)
+    if permitted_bus_ids is not None:
+        placeholders = ",".join("?" for _ in permitted_bus_ids)
+        vis_query += f" AND va.bus_id IN ({placeholders})"
+        vis_params.extend(permitted_bus_ids)
+    if bus_filter and str(bus_filter).strip():
+        vis_query += " AND va.bus_id = ?"
+        vis_params.append(int(bus_filter))
+    if service_filter and service_filter != "ALL":
+        vis_query += " AND UPPER(va.service_type) = ?"
+        vis_params.append(service_filter)
+    if search_filter:
+        vis_query += " AND (lower(va.visitor_name) LIKE ? OR lower(b.bus_number) LIKE ?)"
+        wildcard = f"%{search_filter.lower()}%"
+        vis_params.extend([wildcard, wildcard])
+
+    vis_query += " ORDER BY va.id DESC"
+    vis_rows = [dict(r) for r in conn.execute(vis_query, vis_params).fetchall()]
+
+    # Combine records
+    all_attendance = rows + vis_rows
 
     target_bus_id = permitted_bus_ids[0] if (permitted_bus_ids and len(permitted_bus_ids) > 0) else (int(bus_filter) if bus_filter and str(bus_filter).strip() else None)
-    total_boarded_today = get_bus_boarded_count(target_bus_id, today_str)
+    total_registered_today = get_bus_boarded_count(target_bus_id, today_str)
     total_morning_today = get_bus_boarded_count(target_bus_id, today_str, "MORNING")
     total_evening_today = get_bus_boarded_count(target_bus_id, today_str, "RETURN")
+
+    # Accurate breakdowns
+    student_count = sum(1 for r in rows if r.get("role") == "student")
+    faculty_count = sum(1 for r in rows if r.get("role") == "faculty")
+    parent_vis_count = sum(1 for r in vis_rows if "Parent" in r.get("role", ""))
+    student_vis_count = sum(1 for r in vis_rows if "Student" in r.get("role", ""))
+    total_vis_count = len(vis_rows)
+    total_overall = len(rows) + total_vis_count
+
     conn.close()
 
     return jsonify({
         "success": True,
         "date": raw_date,
-        "total_records": len(rows),
-        "total_boarded_today": total_boarded_today,
+        "total_records": len(all_attendance),
+        "total_boarded_today": total_registered_today + total_vis_count,
         "total_morning_today": total_morning_today,
         "total_evening_today": total_evening_today,
         "capacity": bus_capacity,
-        "attendance": [dict(r) for r in rows]
+        "attendance": all_attendance,
+        "counts": {
+            "student_attendance": student_count,
+            "faculty_attendance": faculty_count,
+            "parent_visitor_attendance": parent_vis_count,
+            "student_visitor_attendance": student_vis_count,
+            "total_visitors": total_vis_count,
+            "total_registered": len(rows),
+            "total_overall": total_overall
+        },
+        "breakdown": {
+            "student_attendance": student_count,
+            "faculty_attendance": faculty_count,
+            "parent_visitor_attendance": parent_vis_count,
+            "student_visitor_attendance": student_vis_count,
+            "total_visitors": total_vis_count,
+            "total_registered": len(rows),
+            "total_overall": total_overall
+        }
     })
 
 
@@ -3208,8 +3676,8 @@ def get_attendance_reports():
 @app.route("/api/buses/seat-availability", methods=["GET"])
 def buses_seat_availability():
     """
-    Capacity & Total Boarded Today across buses.
-    Clearly labels boarded count as total_boarded_today.
+    Capacity & Registered Active Members across buses.
+    Consistent with Admin, Driver, and Incharge views.
     """
     conn = get_connection()
     date_param = normalize_date_param(request.args.get("date"))
@@ -3223,23 +3691,36 @@ def buses_seat_availability():
 
     result = []
     for b in buses:
-        boarded = get_bus_boarded_count(b["id"], today_str)
-        morning_boarded = get_bus_boarded_count(b["id"], today_str, "MORNING")
-        return_boarded = get_bus_boarded_count(b["id"], today_str, "RETURN")
+        active_members = get_bus_active_member_count(b["id"], conn)
         cap = b["capacity"]
-        status = "BUS FULL" if boarded >= cap else "SEATS AVAILABLE"
+        stats = get_bus_seat_capacity_and_occupancy(b["id"], today_str)
+        parent_vis = stats["parent_visitors"] if stats else 0
+        student_vis = stats["student_visitors"] if stats else 0
+        total_vis = stats["total_visitors"] if stats else 0
+        registered_occ = stats["registered_occupancy"] if stats else 0
+        total_boarded = stats["total_occupancy"] if stats else (registered_occ + total_vis)
+        seats_available = stats["available_seats"] if stats else max(0, cap - active_members)
+        is_full = stats["is_full"] if stats else (seats_available <= 0)
+        status = "BUS FULL" if is_full else "SEATS AVAILABLE"
+        morning_boarded = get_bus_boarded_count(b["id"], today_str, "MORNING") + get_bus_visitor_count(b["id"], today_str, "MORNING")
+        return_boarded = get_bus_boarded_count(b["id"], today_str, "RETURN") + get_bus_visitor_count(b["id"], today_str, "RETURN")
         result.append({
             "id": b["id"],
             "bus_id": b["id"],
             "bus_number": b["bus_number"],
             "route_name": b["route_name"],
             "capacity": cap,
-            "total_boarded_today": boarded,
+            "active_members": active_members,
+            "total_boarded_today": total_boarded,
             "morning_boarded": morning_boarded,
             "return_boarded": return_boarded,
-            "seats_available": max(0, cap - boarded),
+            "registered_boarded": registered_occ,
+            "total_visitors": total_vis,
+            "parent_visitors": parent_vis,
+            "student_visitors": student_vis,
+            "seats_available": seats_available,
             "status": status,
-            "is_full": boarded >= cap
+            "is_full": is_full
         })
 
     conn.close()
@@ -3310,7 +3791,7 @@ def bus_eta_calculation(bus_number):
 
     # Estimate travel time assuming 25 km/h urban average transit speed + 5 min buffer
     travel_mins = max(2, int((dist_km / 25.0) * 60) + 5)
-    now_dt = datetime.now()
+    now_dt = get_kolkata_now()
     est_dt = now_dt + timedelta(minutes=travel_mins)
     est_str = est_dt.strftime("%I:%M %p")
 
@@ -3383,7 +3864,7 @@ def driver_report_delay():
     lon = loc["longitude"] if loc else None
     loc_name = loc["current_location"] if loc else "Current Location"
 
-    now_str = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now_str = get_kolkata_str()
     cursor = conn.cursor()
     cursor.execute("""
         INSERT INTO delay_reports (driver_id, bus_id, delay_reason, expected_delay, notes, latitude, longitude, reported_at, status)
@@ -3477,7 +3958,7 @@ def update_delay_report_status(report_id):
         return jsonify({"success": False, "message": "Invalid status."}), 400
 
     conn = get_connection()
-    now_str = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now_str = get_kolkata_str()
     resolved_time = now_str if new_status == "RESOLVED" else None
 
     conn.execute("""
@@ -3524,7 +4005,7 @@ def driver_emergency_sos():
     lon = loc["longitude"] if loc else None
     loc_name = loc["current_location"] if loc else "Live GPS Location"
 
-    now_str = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now_str = get_kolkata_str()
     cursor = conn.cursor()
     cursor.execute("""
         INSERT INTO emergency_alerts (driver_id, bus_id, emergency_type, latitude, longitude, reported_at, status, notes)
@@ -3577,7 +4058,7 @@ def driver_emergency_sos_cancel():
         conn.close()
         return jsonify({"success": False, "message": "No pending emergency alert to cancel."}), 404
 
-    now_str = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now_str = get_kolkata_str()
     conn.execute("""
         UPDATE emergency_alerts
         SET status = 'RESOLVED', notes = COALESCE(notes, '') || ' [Cancelled by driver as accidental]', resolved_at = ?
@@ -3647,7 +4128,7 @@ def update_emergency_alert_status(alert_id):
         return jsonify({"success": False, "message": "Invalid status."}), 400
 
     user_name = session.get("user_name") or user_type.upper()
-    now_str = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now_str = get_kolkata_str()
 
     conn = get_connection()
     if new_status == "ACKNOWLEDGED":
@@ -3751,13 +4232,23 @@ def mark_notifications_read():
     return jsonify({"success": True, "message": "Notifications marked as read."})
 
 
+@app.route("/sw.js")
+def serve_service_worker():
+    """Serves the Service Worker script with root scope for Chrome Push Notifications."""
+    response = send_from_directory("static", "sw.js")
+    response.headers["Content-Type"] = "application/javascript"
+    response.headers["Service-Worker-Allowed"] = "/"
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return response
+
+
 @app.route("/api/push/subscribe", methods=["POST"])
 def push_subscribe():
     user_id = session.get("user_id")
     role = session.get("user_type") or "guest"
     data = request.get_json(silent=True) or request.form
     sub_json = json.dumps(data)
-    now_str = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now_str = get_kolkata_str()
 
     conn = get_connection()
     conn.execute("""
@@ -3795,6 +4286,302 @@ def is_valid_institutional_email(email: str) -> bool:
         r"^[a-zA-Z0-9_.+-]+@(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)*ritchennai\.edu\.in$",
         normalized
     ))
+
+
+def get_domain_mx_hosts(domain: str) -> list:
+    """
+    Resolves MX hosts for a given domain using DNS-over-HTTPS (port 443),
+    with standard fallback to institutional Google Workspace MX exchangers.
+    """
+    try:
+        url = f"https://dns.google/resolve?name={domain}&type=MX"
+        req = urllib.request.Request(url, headers={"User-Agent": "RIT-Transport/2.0"})
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            answers = data.get("Answer", [])
+            mx_list = []
+            for ans in answers:
+                parts = ans.get("data", "").split()
+                if len(parts) >= 2:
+                    prio = int(parts[0])
+                    host = parts[1].rstrip(".")
+                    mx_list.append((prio, host))
+            if mx_list:
+                mx_list.sort(key=lambda x: x[0])
+                return [h for _, h in mx_list]
+    except Exception:
+        pass
+    return ["aspmx.l.google.com", "alt1.aspmx.l.google.com", "alt2.aspmx.l.google.com", "alt3.aspmx.l.google.com", "alt4.aspmx.l.google.com"]
+
+
+def verify_institutional_mailbox(email: str) -> tuple:
+    """
+    Validates institutional mailbox existence before sending registration OTP.
+    Returns (status, message):
+      - 'VALID': Mailbox confirmed to exist on institutional MX server (250 OK).
+      - 'INVALID': Address format invalid or confirmed non-existent (550 NoSuchUser).
+      - 'INDETERMINATE': Server could not determine existence (port blocked, timeout, greylisting).
+        Does NOT falsely reject the address.
+    """
+    if not email or not isinstance(email, str):
+        return "INVALID", "Email ID not found. Please enter a valid email ID."
+
+    email_clean = email.strip().lower()
+    if not is_valid_institutional_email(email_clean):
+        return "INVALID", "Email ID not found. Please enter a valid email ID."
+
+    # Institutional domain MX verification
+    domain = email_clean.split("@")[1]
+    mx_hosts = get_domain_mx_hosts(domain)
+
+    for mx_host in mx_hosts[:2]:
+        try:
+            smtp_client = smtplib.SMTP(mx_host, 25, timeout=4)
+            try:
+                smtp_client.ehlo_or_helo_if_needed()
+                smtp_client.mail("verify@ritchennai.edu.in")
+                code, resp = smtp_client.rcpt(email_clean)
+                if code == 250:
+                    return "VALID", "Mailbox exists and verified."
+                if 550 <= code < 560:
+                    return "INVALID", "Email ID not found. Please enter a valid email ID."
+                if 400 <= code < 500:
+                    return "INDETERMINATE", "Email verification is pending. Please check your inbox or try again shortly."
+            finally:
+                try:
+                    smtp_client.quit()
+                except Exception:
+                    try:
+                        smtp_client.close()
+                    except Exception:
+                        pass
+        except Exception:
+            continue
+
+    return "INDETERMINATE", "Email address verification is pending. Verification code has been dispatched to your institutional email. Please check your inbox."
+
+
+def send_registration_otp(contact: str, otp: str):
+    """
+    Sends registration OTP exclusively to the applicant's institutional email address.
+    Strictly prohibits forwarding, BCC, or copy to admin or any default recipient.
+    Returns (success_bool, message, provider_configured_bool).
+    """
+    provider_cfg = get_email_provider_config()
+
+    if not provider_cfg["is_configured"]:
+        return True, "Verification OTP generated. Email provider is not configured in .env (enter RESEND_API_KEY / BREVO_API_KEY on Render or GMAIL_USER and GMAIL_APP_PASSWORD locally).", False
+
+    if not contact or "@" not in contact:
+        return False, "Invalid email address for OTP delivery.", True
+
+    subject = "RIT Transport - Account Registration Verification Code"
+    text_body = (
+        f"Hello,\n\n"
+        f"Welcome to the RIT Transport Management System.\n\n"
+        f"Your 6-digit email verification code for registration is:\n\n"
+        f"    {otp}\n\n"
+        f"This verification code is valid for 10 minutes.\n\n"
+        f"If you did not initiate this registration request, please disregard this email.\n\n"
+        f"Best regards,\n"
+        f"RIT Transport Team\n"
+        f"Rajalakshmi Institute of Technology, Chennai\n"
+    )
+
+    html_body = f"""<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f8fafc; margin: 0; padding: 24px; color: #1e293b; }}
+    .card {{ max-width: 520px; margin: 0 auto; background: #ffffff; border-radius: 12px; border: 1px solid #e2e8f0; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.05); }}
+    .header {{ background: #0f172a; padding: 24px 32px; text-align: center; }}
+    .header h1 {{ color: #ffffff; margin: 0; font-size: 20px; font-weight: 700; letter-spacing: 0.5px; }}
+    .header p {{ color: #94a3b8; margin: 4px 0 0 0; font-size: 13px; }}
+    .content {{ padding: 32px; }}
+    .otp-box {{ background: #f1f5f9; border: 2px dashed #0284c7; border-radius: 8px; text-align: center; padding: 18px; margin: 24px 0; }}
+    .otp-code {{ font-size: 32px; font-weight: 800; letter-spacing: 8px; color: #0284c7; font-family: monospace; }}
+    .notice {{ font-size: 13px; color: #64748b; line-height: 1.6; }}
+    .footer {{ padding: 20px 32px; background: #f8fafc; border-top: 1px solid #e2e8f0; text-align: center; font-size: 12px; color: #94a3b8; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="header">
+      <h1>RIT Transport Management</h1>
+      <p>Rajalakshmi Institute of Technology</p>
+    </div>
+    <div class="content">
+      <p style="font-size: 15px; margin-top: 0;">Hello,</p>
+      <p style="font-size: 14px; line-height: 1.5; color: #334155;">
+        Welcome to the RIT Transport Management System. Use the 6-digit verification code below to verify your official institutional email and complete your registration:
+      </p>
+      <div class="otp-box">
+        <div class="otp-code">{otp}</div>
+        <p style="margin: 6px 0 0 0; font-size: 12px; color: #64748b;">Valid for 10 minutes</p>
+      </div>
+      <p class="notice">
+        <strong>Security Notice:</strong> Never share this verification code with anyone. If you did not initiate this request, you can safely disregard this email.
+      </p>
+    </div>
+    <div class="footer">
+      &copy; 2026 Rajalakshmi Institute of Technology &bull; Transport Department
+    </div>
+  </div>
+</body>
+</html>"""
+
+    ok, msg_or_id, provider_name = send_transactional_email(contact, subject, text_body, html_body)
+    if ok:
+        return True, "Verification code sent to your institutional email. Valid for 10 minutes.", True
+    else:
+        return False, f"Failed to deliver verification email: {msg_or_id}", True
+
+
+@app.route("/api/auth/register/send-otp", methods=["POST"])
+def auth_register_send_otp():
+    """
+    Sends a 6-digit verification OTP to the submitted institutional email for registration.
+    Validates institutional email format, verifies mailbox existence BEFORE sending,
+    and checks for existing duplicate accounts.
+    Enforces 60-second cooldown and 10-minute expiry.
+    """
+    data = request.get_json(silent=True) or request.form
+    email = (data.get("email") or "").strip().lower()
+
+    if not email:
+        return jsonify({"success": False, "message": "Email address is required."}), 400
+
+    if not is_valid_institutional_email(email):
+        return jsonify({
+            "success": False,
+            "message": "Email ID not found. Please enter a valid email ID."
+        }), 400
+
+    conn = get_connection()
+    existing = conn.execute("SELECT id FROM users WHERE lower(trim(email)) = lower(trim(?)) AND is_active = 1", (email,)).fetchone()
+    if existing:
+        conn.close()
+        return jsonify({
+            "success": False,
+            "message": "An account with this email address already exists. Please sign in or use forgot password."
+        }), 409
+
+    # Enforce 60-second cooldown
+    one_min_ago = (get_kolkata_now() - timedelta(seconds=60)).strftime("%d-%m-%Y %I:%M:%S %p")
+    recent = conn.execute("""
+        SELECT id FROM registration_otps
+        WHERE email = ? AND created_at > ? AND is_verified = 0
+    """, (email, one_min_ago)).fetchone()
+    if recent:
+        conn.close()
+        return jsonify({"success": False, "message": "Please wait at least 60 seconds before requesting a new OTP."}), 429
+
+    # Validate mailbox existence BEFORE sending any OTP or notification
+    v_status, v_msg = verify_institutional_mailbox(email)
+    if v_status == "INVALID":
+        conn.close()
+        return jsonify({
+            "success": False,
+            "message": "Email ID not found. Please enter a valid email ID."
+        }), 400
+
+    # Generate cryptographically secure 6-digit OTP
+    otp = f"{secrets.randbelow(900000) + 100000}"
+    otp_hash = hashlib.sha256(otp.encode("utf-8")).hexdigest()
+    expires_at = (get_kolkata_now() + timedelta(minutes=10)).strftime("%d-%m-%Y %I:%M:%S %p")
+    created_at = get_kolkata_str()
+
+    # Invalidate previous unused OTPs for this email
+    conn.execute("DELETE FROM registration_otps WHERE email = ? AND is_verified = 0", (email,))
+
+    conn.execute("""
+        INSERT INTO registration_otps (email, otp_hash, attempts, is_verified, expires_at, created_at)
+        VALUES (?, ?, 0, 0, ?, ?)
+    """, (email, otp_hash, expires_at, created_at))
+    conn.commit()
+    conn.close()
+
+    sent, msg, configured = send_registration_otp(email, otp)
+    if configured and not sent:
+        return jsonify({
+            "success": False,
+            "message": msg,
+            "provider_configured": True
+        }), 502
+
+    if v_status == "INDETERMINATE":
+        return jsonify({
+            "success": True,
+            "verification_status": "PENDING",
+            "message": "Email address verification is pending. Verification code has been dispatched to your institutional email. Please check your inbox."
+        })
+
+    return jsonify({
+        "success": True,
+        "verification_status": "VERIFIED",
+        "message": "Verification code has been sent to your institutional email. Valid for 10 minutes."
+    })
+
+
+@app.route("/api/auth/register/verify-otp", methods=["POST"])
+def auth_register_verify_otp():
+    """
+    Verifies the submitted registration OTP for an institutional email.
+    Enforces maximum 5 attempts and 10-minute expiry.
+    """
+    data = request.get_json(silent=True) or request.form
+    email = (data.get("email") or "").strip().lower()
+    otp = (data.get("otp") or "").strip()
+
+    if not email or not otp:
+        return jsonify({"success": False, "message": "Email and verification code are required."}), 400
+
+    conn = get_connection()
+    row = conn.execute("""
+        SELECT id, otp_hash, attempts, expires_at
+        FROM registration_otps
+        WHERE email = ? AND is_verified = 0
+        ORDER BY id DESC LIMIT 1
+    """, (email,)).fetchone()
+
+    if not row:
+        conn.close()
+        return jsonify({"success": False, "message": "No active verification request found for this email. Please request a new OTP."}), 404
+
+    # Check attempt limit
+    if row["attempts"] >= 5:
+        conn.execute("DELETE FROM registration_otps WHERE id = ?", (row["id"],))
+        conn.commit()
+        conn.close()
+        return jsonify({"success": False, "message": "Maximum verification attempts exceeded. Please request a new OTP."}), 429
+
+    # Check expiry
+    try:
+        exp_dt = datetime.strptime(row["expires_at"], "%d-%m-%Y %I:%M:%S %p")
+        now_naive = get_kolkata_now().replace(tzinfo=None)
+        if now_naive > exp_dt:
+            conn.execute("DELETE FROM registration_otps WHERE id = ?", (row["id"],))
+            conn.commit()
+            conn.close()
+            return jsonify({"success": False, "message": "Verification code has expired. Please request a new OTP."}), 410
+    except Exception:
+        pass
+
+    # Verify hash
+    entered_hash = hashlib.sha256(otp.encode("utf-8")).hexdigest()
+    if entered_hash != row["otp_hash"]:
+        conn.execute("UPDATE registration_otps SET attempts = attempts + 1 WHERE id = ?", (row["id"],))
+        conn.commit()
+        conn.close()
+        return jsonify({"success": False, "message": "Invalid verification code. Please check and try again."}), 400
+
+    # Mark as verified
+    conn.execute("UPDATE registration_otps SET is_verified = 1 WHERE id = ?", (row["id"],))
+    conn.commit()
+    conn.close()
+
+    return jsonify({"success": True, "message": "Email verified successfully."})
 
 
 @app.route("/api/auth/register", methods=["POST"])
@@ -3855,7 +4642,7 @@ def auth_register():
     if not is_valid_institutional_email(email):
         return jsonify({
             "success": False,
-            "message": "Registration is restricted to official college email addresses ending in @ritchennai.edu.in or department subdomains (e.g., student@ritchennai.edu.in or student@cse.ritchennai.edu.in)."
+            "message": "Email ID not found. Please enter a valid email ID."
         }), 400
 
     clean_mobile = re.sub(r"\D", "", mobile)
@@ -3907,9 +4694,22 @@ def auth_register():
         connection.close()
         return jsonify({"success": False, "message": "This email address is already registered."}), 409
 
+    # Enforce Email OTP Verification
+    otp_record = connection.execute("""
+        SELECT id, is_verified, expires_at FROM registration_otps
+        WHERE email = ? AND is_verified = 1
+        ORDER BY id DESC LIMIT 1
+    """, (email,)).fetchone()
+    if not otp_record:
+        connection.close()
+        return jsonify({
+            "success": False,
+            "message": "Email verification required. Please verify your institutional email address with the OTP before completing registration."
+        }), 400
+
     salt = secrets.token_bytes(16)
     p_hash = hash_password(password, salt)
-    now = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now = get_kolkata_str()
 
     try:
         connection.execute("""
@@ -3947,7 +4747,12 @@ def auth_register():
                 VALUES (?, ?, ?, ?, ?)
             """, (register_number, name, email, p_hash, salt))
 
+        # Mark OTP as consumed
+        connection.execute("UPDATE registration_otps SET is_verified = 2 WHERE id = ?", (otp_record["id"],))
         connection.commit()
+
+        # Check if this bus reached capacity and trigger full bus alert
+        check_and_alert_full_bus(bus_id, connection)
     except sqlite3.IntegrityError as e:
         connection.close()
         return jsonify({"success": False, "message": f"Registration error: {e}"}), 409
@@ -4088,7 +4893,7 @@ def forgot_password_send_otp():
         })
 
     # Enforce 60-second resend cooldown
-    one_min_ago = (datetime.now() - timedelta(seconds=60)).strftime("%d-%m-%Y %I:%M:%S %p")
+    one_min_ago = (get_kolkata_now() - timedelta(seconds=60)).strftime("%d-%m-%Y %I:%M:%S %p")
     recent = connection.execute("""
         SELECT id FROM password_reset_otps
         WHERE user_id = ? AND created_at > ? AND is_used = 0
@@ -4098,23 +4903,29 @@ def forgot_password_send_otp():
         connection.close()
         return jsonify({"success": False, "message": "Please wait at least 60 seconds before requesting a new OTP."}), 429
 
-    # Generate cryptographically secure 6-digit OTP
+    # Generate cryptographically secure 6-digit OTP and single-use confirmation token
     otp = f"{secrets.randbelow(900000) + 100000}"
     otp_hash = hashlib.sha256(otp.encode("utf-8")).hexdigest()
-    expires_at = (datetime.now() + timedelta(minutes=10)).strftime("%d-%m-%Y %I:%M:%S %p")
-    created_at = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    reset_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(reset_token.encode("utf-8")).hexdigest()
+    expires_at = (get_kolkata_now() + timedelta(minutes=15)).strftime("%d-%m-%Y %I:%M:%S %p")
+    created_at = get_kolkata_str()
 
-    # Invalidate previous unused OTPs for this user
-    connection.execute("UPDATE password_reset_otps SET is_used = 1 WHERE user_id = ? AND is_used = 0", (user["id"],))
+    # Invalidate previous unused reset requests for this user
+    connection.execute("UPDATE password_reset_otps SET is_used = 1, status = 'SUPERSEDED' WHERE user_id = ? AND is_used = 0", (user["id"],))
 
     connection.execute("""
-        INSERT INTO password_reset_otps (user_id, contact, otp_hash, attempts, is_used, expires_at, created_at)
-        VALUES (?, ?, ?, 0, 0, ?, ?)
-    """, (user["id"], user["email"], otp_hash, expires_at, created_at))
+        INSERT INTO password_reset_otps (user_id, contact, otp_hash, reset_token_hash, status, attempts, is_used, expires_at, created_at)
+        VALUES (?, ?, ?, ?, 'PENDING', 0, 0, ?, ?)
+    """, (user["id"], user["email"], otp_hash, token_hash, expires_at, created_at))
     connection.commit()
     connection.close()
 
-    sent, msg, configured = send_otp_notification(user["email"], otp)
+    base_url = request.host_url.rstrip("/")
+    yes_url = f"{base_url}/reset-password?token={reset_token}"
+    no_url = f"{base_url}/reset-password/cancel?token={reset_token}"
+
+    sent, msg, configured = send_password_reset_confirmation(user["email"], yes_url, no_url, otp)
 
     if configured and not sent:
         return jsonify({
@@ -4125,7 +4936,7 @@ def forgot_password_send_otp():
 
     response_data = {
         "success": True,
-        "message": msg if configured else "Verification OTP generated. Gmail SMTP is not configured in .env (enter GMAIL_USER and GMAIL_APP_PASSWORD).",
+        "message": "If an account matches that email address, a password reset confirmation has been sent to your registered email.",
         "provider_configured": configured
     }
 
@@ -4174,7 +4985,7 @@ def forgot_password_verify_otp():
     # Check expiration
     try:
         exp_dt = datetime.strptime(record["expires_at"], "%d-%m-%Y %I:%M:%S %p")
-        if datetime.now() > exp_dt:
+        if get_kolkata_now().replace(tzinfo=None) > exp_dt:
             connection.execute("UPDATE password_reset_otps SET is_used = 1 WHERE id = ?", (record["id"],))
             connection.commit()
             connection.close()
@@ -4240,7 +5051,7 @@ def forgot_password_reset():
     # Hash new password
     salt = secrets.token_bytes(16)
     p_hash = hash_password(new_password, salt)
-    now = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now = get_kolkata_str()
 
     connection.execute("""
         UPDATE users
@@ -4260,6 +5071,151 @@ def forgot_password_reset():
     connection.close()
 
     return jsonify({"success": True, "message": "Password updated successfully. You can now login with your new password."})
+
+
+@app.route("/reset-password", methods=["GET"])
+def reset_password_page():
+    """
+    Feature 2: Secure password reset confirmation page.
+    Validates single-use, time-limited token.
+    Renders password reset form or error page.
+    """
+    token = (request.args.get("token") or "").strip()
+    if not token:
+        return render_template("reset_password.html", mode="error", error_message="Password reset token is missing. Please use the link sent to your registered institutional email.")
+
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    conn = get_connection()
+    record = conn.execute("""
+        SELECT p.id, p.user_id, p.contact, p.status, p.is_used, p.expires_at,
+               u.name as user_name, u.email as user_email, u.role
+        FROM password_reset_otps p
+        JOIN users u ON p.user_id = u.id
+        WHERE p.reset_token_hash = ?
+        ORDER BY p.id DESC LIMIT 1
+    """, (token_hash,)).fetchone()
+
+    if not record:
+        conn.close()
+        return render_template("reset_password.html", mode="error", error_message="This password reset link is invalid or does not exist. Please request a new link.")
+
+    if record["status"] == "CANCELLED":
+        conn.close()
+        return render_template("reset_password.html", mode="cancelled", message="This password reset request has been cancelled.")
+
+    if record["is_used"] == 1 or record["status"] == "USED":
+        conn.close()
+        return render_template("reset_password.html", mode="error", error_message="This password reset link has already been used. Please request a new link if needed.")
+
+    # Check expiration
+    try:
+        exp_dt = datetime.strptime(record["expires_at"], "%d-%m-%Y %I:%M:%S %p")
+        if get_kolkata_now().replace(tzinfo=None) > exp_dt:
+            conn.execute("UPDATE password_reset_otps SET is_used = 1, status = 'EXPIRED' WHERE id = ?", (record["id"],))
+            conn.commit()
+            conn.close()
+            return render_template("reset_password.html", mode="error", error_message="This password reset link has expired (15-minute limit). Please request a new link.")
+    except Exception:
+        pass
+
+    conn.close()
+    return render_template(
+        "reset_password.html",
+        mode="reset",
+        token=token,
+        email=record["user_email"],
+        name=record["user_name"],
+        role=record["role"].capitalize()
+    )
+
+
+@app.route("/reset-password/cancel", methods=["GET", "POST"])
+def reset_password_cancel():
+    """
+    Feature 2: NO action cancels and invalidates the pending password reset request.
+    """
+    token = (request.args.get("token") or (request.get_json(silent=True) or {}).get("token") or "").strip()
+    if token:
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        conn = get_connection()
+        conn.execute("UPDATE password_reset_otps SET status = 'CANCELLED', is_used = 1 WHERE reset_token_hash = ?", (token_hash,))
+        conn.commit()
+        conn.close()
+
+    if request.is_json:
+        return jsonify({"success": True, "message": "Password reset request cancelled successfully."})
+
+    return render_template("reset_password.html", mode="cancelled", message="Your password reset request has been cancelled. If you did not make this request, your account remains secure and no changes were made.")
+
+
+@app.route("/api/auth/forgot-password/complete-reset", methods=["POST"])
+def forgot_password_complete_reset():
+    """
+    Feature 2: Securely update password using the single-use token from the confirmation email.
+    """
+    data = request.get_json(silent=True) or request.form
+    token = (data.get("token") or "").strip()
+    new_password = (data.get("new_password") or "").strip()
+    confirm_password = (data.get("confirm_password") or "").strip()
+
+    if not token or not new_password or not confirm_password:
+        return jsonify({"success": False, "message": "All fields are required."}), 400
+
+    if new_password != confirm_password:
+        return jsonify({"success": False, "message": "Passwords do not match."}), 400
+
+    if len(new_password) < 6:
+        return jsonify({"success": False, "message": "Password must be at least 6 characters long."}), 400
+
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    conn = get_connection()
+
+    record = conn.execute("""
+        SELECT p.id, p.user_id, p.status, p.is_used, p.expires_at, u.role, u.register_number
+        FROM password_reset_otps p
+        JOIN users u ON p.user_id = u.id
+        WHERE p.reset_token_hash = ? AND p.is_used = 0
+        ORDER BY p.id DESC LIMIT 1
+    """, (token_hash,)).fetchone()
+
+    if not record or record["status"] == "CANCELLED":
+        conn.close()
+        return jsonify({"success": False, "message": "Invalid, expired, or cancelled reset token."}), 400
+
+    # Check expiration
+    try:
+        exp_dt = datetime.strptime(record["expires_at"], "%d-%m-%Y %I:%M:%S %p")
+        if get_kolkata_now().replace(tzinfo=None) > exp_dt:
+            conn.execute("UPDATE password_reset_otps SET is_used = 1, status = 'EXPIRED' WHERE id = ?", (record["id"],))
+            conn.commit()
+            conn.close()
+            return jsonify({"success": False, "message": "Password reset token has expired. Please request a new reset link."}), 400
+    except Exception:
+        pass
+
+    # Hash new password
+    salt = secrets.token_bytes(16)
+    p_hash = hash_password(new_password, salt)
+    now = get_kolkata_str()
+
+    conn.execute("""
+        UPDATE users
+        SET password_hash = ?, salt = ?, updated_at = ?
+        WHERE id = ?
+    """, (p_hash, salt, now, record["user_id"]))
+
+    if record["role"] == "student":
+        conn.execute("UPDATE students SET password_hash = ?, salt = ? WHERE student_id = ?", (p_hash, salt, record["register_number"]))
+    elif record["role"] == "faculty":
+        conn.execute("UPDATE faculty SET password_hash = ?, salt = ? WHERE faculty_id = ?", (p_hash, salt, record["register_number"]))
+
+    # Invalidate all outstanding reset requests for this user
+    conn.execute("UPDATE password_reset_otps SET is_used = 1, status = 'USED' WHERE id = ?", (record["id"],))
+    conn.execute("UPDATE password_reset_otps SET is_used = 1, status = 'SUPERSEDED' WHERE user_id = ? AND is_used = 0", (record["user_id"],))
+    conn.commit()
+    conn.close()
+
+    return jsonify({"success": True, "message": "Password updated successfully! You can now log in with your new password."})
 
 
 # ============================================================
@@ -4370,7 +5326,7 @@ def user_profile():
             connection.close()
             return jsonify({"success": False, "message": "Selected boarding point does not belong to this bus."}), 400
 
-    now = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now = get_kolkata_str()
     connection.execute("""
         UPDATE users
         SET name = ?, email = ?, mobile = ?, department = ?, academic_year = ?,
@@ -4897,7 +5853,7 @@ def admin_add_driver():
     
     salt = secrets.token_bytes(16)
     p_hash = hash_password(password, salt)
-    now = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now = get_kolkata_str()
 
     if existing:
         if existing["is_active"]:
@@ -4942,7 +5898,7 @@ def admin_assign_driver(driver_id):
         connection.close()
         return jsonify({"success": False, "message": "Bus not found."}), 404
 
-    now = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now = get_kolkata_str()
 
     # Deactivate previous assignments for this driver
     connection.execute("""
@@ -4974,7 +5930,7 @@ def admin_unassign_driver(driver_id):
     if session.get("user_type") != "admin":
         return jsonify({"success": False, "message": "Admin login required."}), 403
 
-    now = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now = get_kolkata_str()
     connection = get_connection()
 
     driver_row = connection.execute("SELECT assigned_bus_id FROM drivers WHERE id = ?", (driver_id,)).fetchone()
@@ -5008,7 +5964,7 @@ def admin_remove_driver(driver_id):
     data = request.get_json(silent=True) or request.form
     reason = (data.get("reason") or "Access revoked by Administrator").strip()
 
-    now = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now = get_kolkata_str()
     connection = get_connection()
 
     driver_row = connection.execute("SELECT name, assigned_bus_id FROM drivers WHERE id = ?", (driver_id,)).fetchone()
@@ -5177,7 +6133,7 @@ def update_location():
             })
 
     now_epoch = time.time()
-    now_str = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now_str = get_kolkata_str()
 
     # Upsert location
     connection.execute("""
@@ -5229,7 +6185,7 @@ def update_bus_status(bus_number):
         return jsonify({"success": False, "message": "No assigned bus."}), 403
 
     now_epoch = time.time()
-    now_str = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now_str = get_kolkata_str()
     connection.execute("""
         UPDATE bus_locations
         SET bus_status = ?, updated_at = ?, last_seen_epoch = ?
@@ -5312,7 +6268,8 @@ def get_bus_location(bus_number):
         elif location["updated_at"]:
             try:
                 dt = datetime.strptime(location["updated_at"], "%d-%m-%Y %I:%M:%S %p")
-                if (datetime.now() - dt).total_seconds() > 90:
+                now_kolkata_naive = get_kolkata_now().replace(tzinfo=None)
+                if (now_kolkata_naive - dt).total_seconds() > 90:
                     active = False
             except Exception:
                 pass
@@ -5350,12 +6307,13 @@ def get_bus_location(bus_number):
             "updated_at": location["updated_at"] if location else None
         })
 
+    today_str = get_today_date_str()
     history = connection.execute("""
         SELECT latitude, longitude, recorded_at
         FROM bus_location_history
-        WHERE bus_id = ?
+        WHERE bus_id = ? AND recorded_at LIKE ? || '%'
         ORDER BY id ASC
-    """, (bus["id"],)).fetchall()
+    """, (bus["id"], today_str)).fetchall()
 
     connection.close()
 
@@ -5431,7 +6389,7 @@ def admin_morning_bus_status(bus_id):
 
     data = request.get_json(silent=True) or request.form
     is_active = int(data.get("is_active", 1))
-    now = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now = get_kolkata_str()
 
     connection = get_connection()
     connection.execute("""
@@ -5466,6 +6424,7 @@ def user_morning_buses():
         ORDER BY b.bus_number
     """).fetchall()
 
+    today_str = get_today_date_str()
     result = []
     for b in buses:
         stops = connection.execute("""
@@ -5475,10 +6434,16 @@ def user_morning_buses():
             ORDER BY stop_order ASC
         """, (b["id"],)).fetchall()
 
+        seat_info = get_bus_seat_capacity_and_occupancy(b["id"], today_str, "MORNING")
+
         result.append({
             "id": b["id"],
             "bus_number": b["bus_number"],
             "route_name": b["route_name"],
+            "capacity": seat_info["capacity"] if seat_info else 50,
+            "total_occupancy": seat_info["total_occupancy"] if seat_info else 0,
+            "available_seats": seat_info["available_seats"] if seat_info else 50,
+            "is_full": seat_info["is_full"] if seat_info else False,
             "stops": [
                 {
                     "id": s["id"],
@@ -5560,7 +6525,7 @@ def admin_update_daily_return(bus_id):
     if is_active is not None:
         current_active = 1 if str(is_active).lower() in ("1", "true", "active") else 0
 
-    now = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now = get_kolkata_str()
     connection.execute("""
         INSERT INTO daily_return_config (bus_id, departure_time, is_active, updated_at)
         VALUES (?, ?, ?, ?)
@@ -5600,18 +6565,24 @@ def get_all_return_buses():
     connection.close()
 
     default_time = "3:50 PM"
+    today_str = get_today_date_str()
+    return_list = []
+    for r in buses:
+        seat_info = get_bus_seat_capacity_and_occupancy(r["id"], today_str, "RETURN")
+        return_list.append({
+            "bus_number": r["bus_number"],
+            "route_name": r["route_name"],
+            "departure_time": r["departure_time"].strip() if (r["departure_time"] and r["departure_time"].strip()) else default_time,
+            "is_special": bool(r["departure_time"] and r["departure_time"].strip() and r["departure_time"].strip() != default_time),
+            "capacity": seat_info["capacity"] if seat_info else 50,
+            "total_occupancy": seat_info["total_occupancy"] if seat_info else 0,
+            "available_seats": seat_info["available_seats"] if seat_info else 50,
+            "is_full": seat_info["is_full"] if seat_info else False
+        })
     return jsonify({
         "success": True,
         "default_time": default_time,
-        "buses": [
-            {
-                "bus_number": r["bus_number"],
-                "route_name": r["route_name"],
-                "departure_time": r["departure_time"].strip() if (r["departure_time"] and r["departure_time"].strip()) else default_time,
-                "is_special": bool(r["departure_time"] and r["departure_time"].strip() and r["departure_time"].strip() != default_time)
-            }
-            for r in buses
-        ]
+        "buses": return_list
     })
 
 
@@ -5658,16 +6629,28 @@ def get_return_bus(bus_number):
 
 @app.route("/api/buses")
 def get_buses():
-    """Returns all buses with their permanent id, bus_number, route_name."""
+    """Returns all buses with their permanent id, bus_number, route_name, capacity, active_members, and availability."""
     connection = get_connection()
-    buses = connection.execute("SELECT id, bus_number, route_name FROM buses ORDER BY bus_number ASC").fetchall()
+    buses = connection.execute("SELECT id, bus_number, route_name, COALESCE(capacity, 50) as capacity FROM buses ORDER BY bus_number ASC").fetchall()
+    result = []
+    for b in buses:
+        active_members = get_bus_active_member_count(b["id"], connection)
+        cap = b["capacity"]
+        seats_avail = max(0, cap - active_members)
+        is_full = active_members >= cap
+        result.append({
+            "id": b["id"],
+            "bus_number": b["bus_number"],
+            "route_name": b["route_name"],
+            "capacity": cap,
+            "active_members": active_members,
+            "seats_available": seats_avail,
+            "is_full": is_full
+        })
     connection.close()
     return jsonify({
         "success": True,
-        "buses": [
-            {"id": b["id"], "bus_number": b["bus_number"], "route_name": b["route_name"]}
-            for b in buses
-        ]
+        "buses": result
     })
 
 
@@ -5800,7 +6783,7 @@ def admin_add_bus():
     if not qr_token:
         qr_token = f"RIT-BUS-{safe_num}-{secrets.token_hex(8).upper()}"
 
-    now = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now = get_kolkata_str()
     try:
         cursor = connection.cursor()
         cursor.execute("""
@@ -6181,7 +7164,7 @@ def admin_save_notice():
     connection = get_connection()
 
     # Prevent accidental duplicate submission within 120 seconds
-    now_dt = datetime.now()
+    now_dt = get_kolkata_now()
     two_mins_ago = (now_dt - timedelta(seconds=120)).strftime("%d-%m-%Y %I:%M:%S %p")
     existing_duplicate = connection.execute("""
         SELECT id, created_at FROM notices
@@ -6199,7 +7182,7 @@ def admin_save_notice():
             "is_duplicate": True
         }), 409
 
-    now = datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")
+    now = get_kolkata_str()
     cursor = connection.cursor()
     cursor.execute("""
         INSERT INTO notices (
@@ -6212,6 +7195,15 @@ def admin_save_notice():
     notice_id = cursor.lastrowid
     connection.commit()
     connection.close()
+
+    # Trigger operational Chrome push notification to students/faculty
+    broadcast_operational_notification(
+        alert_type="ADMIN_NOTICE",
+        title=f"📢 Notice: {title}",
+        message=message[:200] + ("..." if len(message) > 200 else ""),
+        bus_id=None,
+        metadata={"notice_id": notice_id, "priority": priority, "target_audience": target_audience}
+    )
 
     # Trigger automatic email distribution to active students & faculty (with file attachment if provided)
     delivery_summary = send_notice_email_distribution(
@@ -6378,7 +7370,7 @@ def admin_export_drivers_pdf():
     story = [
         Paragraph("RAJALAKSHMI INSTITUTE OF TECHNOLOGY", title_style),
         Paragraph("DEPARTMENT OF CAMPUS TRANSPORTATION &bull; OFFICIAL DRIVERS ROSTER", sub_style),
-        Paragraph(f"Generated on: {datetime.now().strftime('%d-%m-%Y %I:%M %p')}", sub_style),
+        Paragraph(f"Generated on: {get_kolkata_str('%d-%m-%Y %I:%M %p')}", sub_style),
         Spacer(1, 14)
     ]
 
@@ -6419,7 +7411,7 @@ def admin_export_drivers_pdf():
     doc.build(story, canvasmaker=NumberedCanvas)
     buffer.seek(0)
 
-    filename = f"RIT_Drivers_Roster_{datetime.now().strftime('%Y%m%d')}.pdf"
+    filename = f"RIT_Drivers_Roster_{get_kolkata_str('%Y%m%d')}.pdf"
     return send_file(
         buffer,
         mimetype="application/pdf",
@@ -6547,8 +7539,9 @@ def admin_export_morning_buses_pdf():
     doc.build(story, canvasmaker=NumberedCanvas)
     buffer.seek(0)
 
-    filename = f"RIT_Morning_Bus_Schedule_{datetime.now().strftime('%Y%m%d')}.pdf"
+    filename = f"RIT_Morning_Bus_Schedule_{get_kolkata_str('%Y%m%d')}.pdf"
     return send_file(
+        
         buffer,
         mimetype="application/pdf",
         as_attachment=True,
@@ -6624,7 +7617,7 @@ def admin_export_return_buses_pdf():
     story = [
         Paragraph("RAJALAKSHMI INSTITUTE OF TECHNOLOGY", title_style),
         Paragraph("DEPARTMENT OF CAMPUS TRANSPORTATION &bull; DAILY RETURN BUS SCHEDULE", sub_style),
-        Paragraph(f"Generated on: {datetime.now().strftime('%d-%m-%Y %I:%M %p')}", sub_style),
+        Paragraph(f"Generated on: {get_kolkata_str('%d-%m-%Y %I:%M %p')}", sub_style),
         Spacer(1, 14)
     ]
 
@@ -6662,7 +7655,7 @@ def admin_export_return_buses_pdf():
     doc.build(story, canvasmaker=NumberedCanvas)
     buffer.seek(0)
 
-    filename = f"RIT_Return_Bus_Schedule_{datetime.now().strftime('%Y%m%d')}.pdf"
+    filename = f"RIT_Return_Bus_Schedule_{get_kolkata_str('%Y%m%d')}.pdf"
     return send_file(
         buffer,
         mimetype="application/pdf",
@@ -6750,12 +7743,36 @@ def admin_login():
     username = (data.get("username") or "").strip()
     password = (data.get("password") or "").strip()
 
+    conn = get_connection()
+    admin_user = conn.execute("""
+        SELECT id, name, username, register_number, email, password_hash, salt, is_active
+        FROM users
+        WHERE role = 'admin' AND is_active = 1
+          AND (lower(trim(username)) = lower(trim(?))
+               OR lower(trim(register_number)) = lower(trim(?))
+               OR lower(trim(email)) = lower(trim(?)))
+    """, (username, username, username)).fetchone()
+
+    # Case 1: Configured default credentials
     if username == ADMIN_USERNAME and password == ADMIN_PASSWORD:
         session.clear()
         session["user_type"] = "admin"
-        session["user_name"] = "Administrator"
+        session["user_id"] = admin_user["id"] if admin_user else 1
+        session["user_name"] = admin_user["name"] if admin_user else "Administrator"
+        conn.close()
         return jsonify({"success": True, "redirect": "/admin"})
 
+    # Case 2: Multi-admin support using password hash in users table
+    if admin_user and admin_user["password_hash"] and admin_user["salt"]:
+        if verify_password(password, admin_user["salt"], admin_user["password_hash"]):
+            session.clear()
+            session["user_type"] = "admin"
+            session["user_id"] = admin_user["id"]
+            session["user_name"] = admin_user["name"] or "Administrator"
+            conn.close()
+            return jsonify({"success": True, "redirect": "/admin"})
+
+    conn.close()
     return jsonify({"success": False, "message": "Invalid admin username or password."}), 401
 
 
@@ -6764,6 +7781,305 @@ def admin():
     if session.get("user_type") != "admin":
         return redirect(url_for("admin_login"))
     return render_template("admin.html")
+
+
+# ============================================================
+# FEATURE 3 — ADMIN PROFILE SETTINGS
+# ============================================================
+
+@app.route("/api/admin/profile", methods=["GET"])
+def admin_get_profile():
+    """
+    Feature 3: Authorized Admin views profile settings.
+    Ordinary users cannot access Admin profile settings.
+    """
+    if session.get("user_type") != "admin":
+        return jsonify({"success": False, "message": "Admin authorization required."}), 403
+
+    conn = get_connection()
+    admin_id = session.get("user_id")
+
+    admin = None
+    if admin_id:
+        admin = conn.execute("""
+            SELECT id, name, username, register_number, email, phone, role, is_active, created_at, updated_at
+            FROM users
+            WHERE id = ? AND role = 'admin'
+        """, (admin_id,)).fetchone()
+
+    if not admin:
+        admin = conn.execute("""
+            SELECT id, name, username, register_number, email, phone, role, is_active, created_at, updated_at
+            FROM users
+            WHERE role = 'admin' AND is_active = 1
+            ORDER BY id ASC LIMIT 1
+        """).fetchone()
+
+    conn.close()
+
+    if not admin:
+        return jsonify({
+            "success": True,
+            "profile": {
+                "name": session.get("user_name", "BusMate Administrator"),
+                "staff_code": "ADMIN001",
+                "email": "",
+                "role": "System Administrator",
+                "account_info": {
+                    "role": "admin",
+                    "status": "Active",
+                    "created_at": "System Initialization",
+                    "updated_at": "---"
+                }
+            }
+        })
+
+    return jsonify({
+        "success": True,
+        "profile": {
+            "id": admin["id"],
+            "name": admin["name"] or "BusMate Administrator",
+            "full_name": admin["name"] or "BusMate Administrator",
+            "staff_code": admin["register_number"] or admin["username"] or "ADMIN001",
+            "email": admin["email"] or "",
+            "phone": admin["phone"] or "",
+            "role": "System Administrator",
+            "account_info": {
+                "role": admin["role"],
+                "status": "Active" if admin["is_active"] else "Inactive",
+                "created_at": admin["created_at"] or "System Initialization",
+                "updated_at": admin["updated_at"] or "---"
+            }
+        }
+    })
+
+
+@app.route("/api/admin/profile", methods=["POST"])
+def admin_update_profile():
+    """
+    Feature 3: Authorized Admin updates permitted profile fields:
+    - Full Name
+    - Staff Code (institutional format)
+    - Registered Email Address (institutional domain validation)
+    Validates uniqueness, checks permissions, writes audit record.
+    """
+    if session.get("user_type") != "admin":
+        return jsonify({"success": False, "message": "Admin authorization required."}), 403
+
+    data = request.get_json(silent=True) or request.form
+    name = (data.get("full_name") or data.get("name") or "").strip()
+    staff_code = (data.get("staff_code") or data.get("register_number") or "").strip().upper()
+    email = (data.get("email") or "").strip().lower()
+
+    if not name or len(name) < 2:
+        return jsonify({"success": False, "message": "Please enter a valid full name (minimum 2 characters)."}), 400
+
+    if not staff_code or len(staff_code) < 3 or not re.match(r"^[A-Z0-9_\-\.]{3,30}$", staff_code):
+        return jsonify({"success": False, "message": "Staff Code must follow institutional format (alphanumeric, 3-30 characters, e.g. ADM001 or STAFF101)."}), 400
+
+    if not email or not is_valid_institutional_email(email):
+        return jsonify({"success": False, "message": "Email ID not found. Please enter a valid institutional email ID (@ritchennai.edu.in)."}), 400
+
+    conn = get_connection()
+    admin_id = session.get("user_id")
+
+    current_admin = None
+    if admin_id:
+        current_admin = conn.execute("SELECT id, name, register_number, email FROM users WHERE id = ? AND role = 'admin'", (admin_id,)).fetchone()
+    if not current_admin:
+        current_admin = conn.execute("SELECT id, name, register_number, email FROM users WHERE role = 'admin' AND is_active = 1 ORDER BY id ASC LIMIT 1").fetchone()
+
+    target_id = current_admin["id"] if current_admin else 1
+
+    # Check for duplicate email (excluding this admin)
+    dup_email = conn.execute("""
+        SELECT id FROM users
+        WHERE lower(trim(email)) = lower(trim(?)) AND id != ?
+    """, (email, target_id)).fetchone()
+    if dup_email:
+        conn.close()
+        return jsonify({"success": False, "message": "An account with this email address already exists. Please use a unique email."}), 409
+
+    # Check for duplicate staff code (excluding this admin)
+    dup_code = conn.execute("""
+        SELECT id FROM users
+        WHERE (lower(trim(register_number)) = lower(trim(?)) OR lower(trim(username)) = lower(trim(?))) AND id != ?
+    """, (staff_code, staff_code, target_id)).fetchone()
+    if dup_code:
+        conn.close()
+        return jsonify({"success": False, "message": "An account with this Staff Code already exists. Please use a unique Staff Code."}), 409
+
+    now_str = get_kolkata_str()
+    conn.execute("""
+        UPDATE users
+        SET name = ?, register_number = ?, email = ?, updated_at = ?
+        WHERE id = ?
+    """, (name, staff_code, email, now_str, target_id))
+
+    # Audit log
+    client_ip = request.remote_addr or "127.0.0.1"
+    details = f"Admin profile updated: name='{name}', staff_code='{staff_code}', email='{email}'"
+    conn.execute("""
+        INSERT INTO admin_audit_logs (admin_id, action, details, ip_address, created_at)
+        VALUES (?, 'ADMIN_PROFILE_UPDATE', ?, ?, ?)
+    """, (target_id, details, client_ip, now_str))
+
+    conn.commit()
+    conn.close()
+
+    session["user_name"] = name
+
+    return jsonify({
+        "success": True,
+        "message": "Admin profile settings updated successfully.",
+        "profile": {
+            "id": target_id,
+            "name": name,
+            "staff_code": staff_code,
+            "email": email,
+            "role": "System Administrator",
+            "updated_at": now_str
+        }
+    })
+
+
+# ============================================================
+# FEATURE 4 — VISITOR QR SCANNING & BUS ATTENDANCE
+# ============================================================
+
+@app.route("/api/visitor/buses", methods=["GET"])
+def visitor_get_buses():
+    """
+    Feature 4: Public endpoint for Visitor portal seat availability.
+    Returns:
+    - Bus Number
+    - Route
+    - Total Capacity
+    - Current Occupancy (Registered Active Passenger Occupancy + Active Visitor Occupancy)
+    - Available Seats: Capacity - Registered - Visitors
+    - is_full: True when available seats <= 0
+    """
+    today_str = get_today_date_str()
+    service_type = (request.args.get("service_type") or get_current_service_type()).strip().upper()
+
+    conn = get_connection()
+    buses = conn.execute("""
+        SELECT id, bus_number, route_name, COALESCE(capacity, 50) as capacity, qr_code
+        FROM buses
+        ORDER BY CAST(SUBSTR(bus_number, 2) AS INTEGER) ASC, bus_number ASC
+    """).fetchall()
+    conn.close()
+
+    result = []
+    for b in buses:
+        stats = get_bus_seat_capacity_and_occupancy(b["id"], today_str, service_type)
+        if stats:
+            result.append(stats)
+
+    return jsonify({
+        "success": True,
+        "travel_date": today_str,
+        "service_type": service_type,
+        "total_buses": len(result),
+        "buses": result
+    })
+
+
+@app.route("/api/visitor/scan-bus-qr", methods=["POST"])
+def visitor_scan_bus_qr():
+    """
+    Feature 4: Visitors check seats and confirm boarding via physical Bus QR code.
+    No student/faculty login required.
+    Validates:
+    1. Valid Bus QR token.
+    2. Category: 'visitor', Visitor Type: 'parent' or 'student'.
+    3. Visitor Name (non-empty).
+    4. Seat availability: Capacity - Registered - Visitors > 0.
+    5. Prevents duplicate active visitor boarding on the same bus/date/service.
+    6. Stores attendance record in visitor_attendance.
+    """
+    data = request.get_json(silent=True) or request.form
+    qr_code = (data.get("qr_code") or data.get("qr_token") or "").strip()
+    visitor_type = (data.get("visitor_type") or "").strip().lower()
+    visitor_name = (data.get("visitor_name") or data.get("name") or "").strip()
+    device_token = (data.get("device_token") or "").strip()
+
+    if not qr_code:
+        return jsonify({"success": False, "message": "Bus QR code token is required."}), 400
+
+    if visitor_type not in ["parent", "student"]:
+        return jsonify({"success": False, "message": "Please specify who you are: Parent or Student."}), 400
+
+    if not visitor_name or len(visitor_name) < 2:
+        return jsonify({"success": False, "message": "Please enter your full name (minimum 2 characters)."}), 400
+
+    conn = get_connection()
+    bus = conn.execute("""
+        SELECT id, bus_number, route_name, COALESCE(capacity, 50) as capacity, qr_code
+        FROM buses
+        WHERE qr_code = ?
+    """, (qr_code,)).fetchone()
+
+    if not bus:
+        conn.close()
+        return jsonify({"success": False, "message": "Invalid Bus QR code. Please scan an official RIT Bus QR code."}), 404
+
+    today_str = get_today_date_str()
+    now_time = get_now_time_str()
+    service_type = (data.get("service_type") or get_current_service_type()).strip().upper()
+    if service_type not in ["MORNING", "RETURN"]:
+        service_type = "MORNING"
+
+    # Enforce Seat Availability
+    stats = get_bus_seat_capacity_and_occupancy(bus["id"], today_str, service_type)
+    if not stats or stats["available_seats"] <= 0:
+        conn.close()
+        return jsonify({
+            "success": False,
+            "message": f"Bus {bus['bus_number']} ({bus['route_name']}) is FULL ({stats['total_occupancy']}/{stats['capacity']} occupied). No seats available for visitor boarding."
+        }), 400
+
+    # Prevent Duplicate Active Visitor Boarding on same bus and service
+    existing = conn.execute("""
+        SELECT id FROM visitor_attendance
+        WHERE bus_id = ? AND travel_date = ? AND UPPER(service_type) = ?
+          AND lower(trim(visitor_name)) = lower(trim(?))
+          AND status = 'BOARDED'
+    """, (bus["id"], today_str, service_type, visitor_name)).fetchone()
+
+    if existing:
+        conn.close()
+        return jsonify({
+            "success": False,
+            "message": f"Boarding attendance for {visitor_name} is already confirmed on Bus {bus['bus_number']} ({service_type.capitalize()} Service) today."
+        }), 409
+
+    # Insert visitor boarding attendance
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO visitor_attendance (bus_id, visitor_name, visitor_type, category, boarding_time, travel_date, service_type, status, device_token)
+        VALUES (?, ?, ?, 'visitor', ?, ?, ?, 'BOARDED', ?)
+    """, (bus["id"], visitor_name, visitor_type, now_time, today_str, service_type, device_token))
+    conn.commit()
+    conn.close()
+
+    updated_stats = get_bus_seat_capacity_and_occupancy(bus["id"], today_str, service_type)
+
+    return jsonify({
+        "success": True,
+        "message": f"✅ Boarding confirmed on Bus {bus['bus_number']} ({bus['route_name']}) as {visitor_type.capitalize()} Visitor.",
+        "attendance": {
+            "bus_number": bus["bus_number"],
+            "route_name": bus["route_name"],
+            "visitor_name": visitor_name,
+            "visitor_type": visitor_type,
+            "category": "visitor",
+            "service_type": service_type,
+            "boarding_time": now_time,
+            "travel_date": today_str,
+            "available_seats_remaining": updated_stats["available_seats"] if updated_stats else 0
+        }
+    })
 
 
 # ============================================================

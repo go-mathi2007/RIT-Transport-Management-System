@@ -71,13 +71,120 @@
 <main class="container">
 
     <!-- WELCOME CARD -->
-    <section class="welcome-card">
-        <h2>Welcome to RIT Transport – Guest Access 🚌</h2>
-        <p>Explore all official Rajalakshmi Institute of Technology campus bus routes, active morning schedules, boarding points, evening return schedules, and real-time live bus tracking. Designed for new joiners, guests, and campus visitors.</p>
+    <section class="welcome-card" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:16px;">
+        <div style="flex:1; min-width:280px;">
+            <h2>Welcome to RIT Transport – Guest Access 🚌</h2>
+            <p>Explore all official Rajalakshmi Institute of Technology campus bus routes, active morning schedules, boarding points, evening return schedules, real-time seat availability, and live bus tracking. Designed for new joiners, guests, and campus visitors.</p>
+        </div>
+        <button type="button" class="primary-btn" onclick="openVisitorBoardingBox()" style="background:#075fce; color:#ffffff !important; font-weight:700; padding:11px 20px; border-radius:10px; font-size:14px; box-shadow:0 4px 12px rgba(7,95,206,0.3); display:inline-flex; align-items:center; gap:8px;">
+            📷 Scan Bus QR to Board
+        </button>
     </section>
 
     <!-- PORTAL GRID -->
     <div class="portal-grid">
+
+        <!-- =================================================
+             0. VISITOR BUS BOARDING & SEAT CHECK (FEATURE 4)
+        ================================================== -->
+        <details class="portal-box" name="guestPortal" id="visitorBoardingBox" ontoggle="if(this.open){loadVisitorFleetSeats();}else{stopVisitorCamera();}">
+            <summary>
+                <span class="box-icon">🎫</span>
+                <span class="box-title">Scan Bus QR & Board</span>
+                <span class="box-subtitle">Public QR boarding & live seat check (No login required)</span>
+            </summary>
+
+            <div class="box-content" style="max-width:640px; margin:0 auto;">
+                <h3>🎫 Visitor Bus Boarding & Seat Availability</h3>
+                <p style="color:#64748b; font-size:14px; margin-bottom:16px;">
+                    Scan the permanent RIT Transport QR code displayed inside any campus bus to mark attendance and confirm seat availability. No student or faculty account required.
+                </p>
+
+                <div id="visitorScanStatus" style="display:none; padding:12px 16px; border-radius:8px; margin-bottom:16px; font-size:13px; font-weight:600;"></div>
+
+                <!-- Camera / Scanner container -->
+                <div id="visitorCameraContainer" style="background:#0f172a; border-radius:12px; overflow:hidden; position:relative; min-height:220px; display:flex; flex-direction:column; align-items:center; justify-content:center; margin-bottom:16px;">
+                    <video id="visitorVideo" playsinline autoplay style="width:100%; max-height:260px; object-fit:cover; display:none;"></video>
+                    <canvas id="visitorCanvas" style="display:none;"></canvas>
+
+                    <div id="visitorPlaceholder" style="padding:28px 20px; color:#cbd5e1; text-align:center;">
+                        <div style="font-size:42px; margin-bottom:8px;">📷</div>
+                        <div style="font-size:14px; font-weight:600; margin-bottom:12px;">Bus QR Camera Scanner Ready</div>
+                        <button type="button" class="primary-btn" onclick="startVisitorCamera()" style="background:#075fce; color:#fff; border:none; padding:10px 20px; border-radius:8px; font-weight:700; cursor:pointer;">
+                            Open Camera to Scan
+                        </button>
+                    </div>
+
+                    <div id="visitorCameraControls" style="display:none; position:absolute; bottom:10px; z-index:10;">
+                        <button type="button" onclick="stopVisitorCamera()" style="background:rgba(239,68,68,0.9); color:#fff; border:none; padding:6px 14px; border-radius:6px; font-size:12px; font-weight:700; cursor:pointer;">
+                            Stop Camera
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Visitor Boarding Form -->
+                <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:18px; margin-bottom:16px;">
+                    <div style="margin-bottom:14px;">
+                        <label style="display:block; font-size:12px; font-weight:700; color:#334155; margin-bottom:6px;">
+                            Bus QR Code / Token: <span style="color:#dc2626;">*</span>
+                        </label>
+                        <input type="text" id="visitorQrInput" placeholder="Scan QR or enter code (e.g. RIT-BUS-R10-XXXX)" style="width:100%; padding:9px 12px; border:1px solid #cbd5e1; border-radius:6px; font-size:13px; font-family:monospace; text-transform:uppercase;">
+                    </div>
+
+                    <div style="margin-bottom:14px;">
+                        <label style="display:block; font-size:12px; font-weight:700; color:#334155; margin-bottom:6px;">
+                            Who are you? <span style="color:#dc2626;">*</span>
+                        </label>
+                        <div style="display:flex; gap:20px; align-items:center; padding:6px 0;">
+                            <label style="display:flex; align-items:center; gap:6px; font-size:14px; font-weight:600; color:#1e293b; cursor:pointer;">
+                                <input type="radio" name="visitorTypeRadio" value="parent" checked style="accent-color:#075fce; width:16px; height:16px;">
+                                👨‍👩‍👧 Parent
+                            </label>
+                            <label style="display:flex; align-items:center; gap:6px; font-size:14px; font-weight:600; color:#1e293b; cursor:pointer;">
+                                <input type="radio" name="visitorTypeRadio" value="student" style="accent-color:#075fce; width:16px; height:16px;">
+                                🎓 Student (Guest / Visiting)
+                            </label>
+                        </div>
+                    </div>
+
+                    <div style="margin-bottom:14px;">
+                        <label style="display:block; font-size:12px; font-weight:700; color:#334155; margin-bottom:6px;">
+                            Visitor Full Name: <span style="color:#dc2626;">*</span>
+                        </label>
+                        <input type="text" id="visitorNameInput" placeholder="Enter your full name" style="width:100%; padding:9px 12px; border:1px solid #cbd5e1; border-radius:6px; font-size:13px;">
+                    </div>
+
+                    <div style="margin-bottom:14px;">
+                        <label style="display:block; font-size:12px; font-weight:700; color:#334155; margin-bottom:6px;">
+                            Service Type:
+                        </label>
+                        <select id="visitorServiceTypeSelect" style="width:100%; padding:9px 12px; border:1px solid #cbd5e1; border-radius:6px; font-size:13px;">
+                            <option value="MORNING">Morning (AM) Service</option>
+                            <option value="RETURN">Return (PM) Service</option>
+                        </select>
+                    </div>
+
+                    <div style="background:#eff6ff; border-left:4px solid #075fce; padding:10px 14px; border-radius:6px; font-size:12px; color:#1e40af; margin-bottom:14px; line-height:1.4;">
+                        ℹ️ <strong>Notice:</strong> Your name is recorded for transport attendance and bus capacity management. Boarding is subject to seat availability.
+                    </div>
+
+                    <button type="button" id="btnConfirmVisitorBoarding" class="primary-btn full-btn" onclick="submitVisitorBoarding()" style="padding:12px 18px; font-size:14px; font-weight:800; cursor:pointer;">
+                        Confirm Bus Boarding
+                    </button>
+                </div>
+
+                <!-- Fleet Seat Availability Overview in Box -->
+                <div style="margin-top:20px; border-top:1px solid #e2e8f0; padding-top:16px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+                        <h4 style="font-size:15px; margin:0; color:#0f243e;">💺 Real-Time Seat Availability Across Buses</h4>
+                        <button type="button" class="btn-action" onclick="loadVisitorFleetSeats()" style="padding:5px 12px; font-size:12px; cursor:pointer;">🔄 Refresh</button>
+                    </div>
+                    <div id="visitorFleetSeatList" class="route-list" style="max-height:360px; overflow-y:auto;">
+                        <div style="text-align:center; padding:15px; color:#64748b;">Loading seat availability...</div>
+                    </div>
+                </div>
+            </div>
+        </details>
 
         <!-- =================================================
              1. MORNING BUSES
@@ -351,6 +458,269 @@ async function loadVisitorNotices() {
     }
 }
 
+// ==========================================
+// FEATURE 4: VISITOR QR SCANNING & ATTENDANCE
+// ==========================================
+let visitorCameraStream = null;
+let visitorScanAnimationId = null;
+let isVisitorSubmitting = false;
+
+function openVisitorBoardingBox(presetQr = null) {
+    const box = document.getElementById("visitorBoardingBox");
+    if (!box) return;
+    if (presetQr) {
+        const qrInput = document.getElementById("visitorQrInput");
+        if (qrInput) qrInput.value = presetQr;
+    }
+    box.open = true;
+    box.dispatchEvent(new Event("toggle"));
+    box.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function startVisitorCamera() {
+    if (isVisitorSubmitting) return;
+    stopVisitorCamera();
+
+    const video = document.getElementById("visitorVideo");
+    const placeholder = document.getElementById("visitorPlaceholder");
+    const controls = document.getElementById("visitorCameraControls");
+    const statusBox = document.getElementById("visitorScanStatus");
+
+    if (statusBox) statusBox.style.display = "none";
+
+    try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            throw new Error("Camera API not supported in this browser. Please enter the QR code manually.");
+        }
+
+        try {
+            visitorCameraStream = await navigator.mediaDevices.getUserMedia({
+                video: { facingMode: { ideal: "environment" } }
+            });
+        } catch (camErr) {
+            visitorCameraStream = await navigator.mediaDevices.getUserMedia({ video: true });
+        }
+
+        video.srcObject = visitorCameraStream;
+        video.setAttribute("playsinline", "true");
+        video.style.display = "block";
+        placeholder.style.display = "none";
+        controls.style.display = "block";
+        await video.play();
+
+        const canvas = document.getElementById("visitorCanvas");
+        const ctx = canvas ? canvas.getContext("2d", { willReadFrequently: true }) : null;
+        let barcodeDetector = null;
+        if ('BarcodeDetector' in window) {
+            try {
+                barcodeDetector = new BarcodeDetector({ formats: ['qr_code'] });
+            } catch (e) {
+                barcodeDetector = null;
+            }
+        }
+
+        async function scanFrame() {
+            if (!visitorCameraStream || isVisitorSubmitting) return;
+            try {
+                if (video.readyState === video.HAVE_ENOUGH_DATA) {
+                    let detectedCode = null;
+                    if (barcodeDetector) {
+                        try {
+                            const barcodes = await barcodeDetector.detect(video);
+                            if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
+                                detectedCode = barcodes[0].rawValue;
+                            }
+                        } catch (bErr) {}
+                    }
+                    if (!detectedCode && typeof jsQR === 'function' && ctx && canvas) {
+                        canvas.width = video.videoWidth;
+                        canvas.height = video.videoHeight;
+                        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+                        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                        const code = jsQR(imageData.data, imageData.width, imageData.height, {
+                            inversionAttempts: "dontInvert"
+                        });
+                        if (code && code.data) {
+                            detectedCode = code.data;
+                        }
+                    }
+                    if (detectedCode) {
+                        stopVisitorCamera();
+                        const input = document.getElementById("visitorQrInput");
+                        if (input) input.value = detectedCode;
+                        showVisitorScanStatus(`📷 Scanned Bus QR: ${detectedCode}. Click 'Confirm Bus Boarding' below.`, "success");
+                        return;
+                    }
+                }
+            } catch (err) {}
+            visitorScanAnimationId = requestAnimationFrame(scanFrame);
+        }
+        scanFrame();
+    } catch (e) {
+        if (placeholder) placeholder.style.display = "block";
+        if (video) video.style.display = "none";
+        if (controls) controls.style.display = "none";
+        let errMsg = "Camera access denied or unavailable. Please enter the QR code manually.";
+        if (e.name === 'NotAllowedError' || e.name === 'PermissionDeniedError') {
+            errMsg = "Camera permission was denied. Please allow camera access in your browser settings or enter the code manually.";
+        }
+        showVisitorScanStatus(errMsg, "error");
+    }
+}
+
+function stopVisitorCamera() {
+    if (visitorScanAnimationId) {
+        cancelAnimationFrame(visitorScanAnimationId);
+        visitorScanAnimationId = null;
+    }
+    if (visitorCameraStream) {
+        try {
+            visitorCameraStream.getTracks().forEach(t => t.stop());
+        } catch (e) {}
+        visitorCameraStream = null;
+    }
+    const video = document.getElementById("visitorVideo");
+    const placeholder = document.getElementById("visitorPlaceholder");
+    const controls = document.getElementById("visitorCameraControls");
+    if (video) video.style.display = "none";
+    if (placeholder) placeholder.style.display = "block";
+    if (controls) controls.style.display = "none";
+}
+
+function showVisitorScanStatus(message, type) {
+    const statusBox = document.getElementById("visitorScanStatus");
+    if (!statusBox) return;
+    statusBox.style.display = "block";
+    if (type === "success") {
+        statusBox.style.background = "#dcfce7";
+        statusBox.style.color = "#15803d";
+        statusBox.style.border = "1px solid #86efac";
+    } else {
+        statusBox.style.background = "#fee2e2";
+        statusBox.style.color = "#b91c1c";
+        statusBox.style.border = "1px solid #fca5a5";
+    }
+    statusBox.innerHTML = message;
+}
+
+async function submitVisitorBoarding() {
+    if (isVisitorSubmitting) return;
+
+    const qrInput = document.getElementById("visitorQrInput");
+    const nameInput = document.getElementById("visitorNameInput");
+    const serviceSelect = document.getElementById("visitorServiceTypeSelect");
+    const typeRadio = document.querySelector('input[name="visitorTypeRadio"]:checked');
+
+    const qrCode = (qrInput?.value || "").trim();
+    const visitorName = (nameInput?.value || "").trim();
+    const visitorType = (typeRadio?.value || "parent").trim().toLowerCase();
+    const serviceType = (serviceSelect?.value || "MORNING").trim().toUpperCase();
+
+    if (!qrCode) {
+        showVisitorScanStatus("⚠️ Please scan or enter a valid Bus QR Code token.", "error");
+        qrInput?.focus();
+        return;
+    }
+    if (!visitorName || visitorName.length < 2) {
+        showVisitorScanStatus("⚠️ Please enter your full name (at least 2 characters).", "error");
+        nameInput?.focus();
+        return;
+    }
+
+    isVisitorSubmitting = true;
+    showVisitorScanStatus("⏳ Verifying seat availability and confirming boarding...", "success");
+
+    try {
+        const res = await fetch("/api/visitor/scan-bus-qr", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Accept": "application/json"
+            },
+            body: JSON.stringify({
+                qr_code: qrCode,
+                visitor_type: visitorType,
+                visitor_name: visitorName,
+                service_type: serviceType
+            })
+        });
+
+        const data = await res.json();
+        if (data.success && data.attendance) {
+            const att = data.attendance;
+            const stats = data.capacity_stats || {};
+            const successHtml = `
+                <div style="background:#ffffff; border:2px solid #22c55e; border-radius:10px; padding:16px; margin-top:8px;">
+                    <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
+                        <span style="font-size:22px;">✅</span>
+                        <strong style="font-size:16px; color:#15803d;">Boarding Confirmed!</strong>
+                    </div>
+                    <p style="margin:4px 0; color:#334155; font-size:14px;">
+                        Welcome aboard, <strong>${escapeHTML(att.visitor_name)}</strong> (${escapeHTML(att.visitor_type.toUpperCase())} VISITOR).
+                    </p>
+                    <div style="margin-top:10px; padding:10px; background:#f0fdf4; border-radius:8px; font-size:13px; color:#166534; line-height:1.6;">
+                        <div>🚌 <strong>Bus:</strong> Bus ${escapeHTML(att.bus_number)} &bull; ${escapeHTML(att.route_name)}</div>
+                        <div>🕒 <strong>Boarding Time (IST):</strong> ${escapeHTML(att.boarding_time)} (${escapeHTML(att.service_type)})</div>
+                        <div>💺 <strong>Seats Remaining:</strong> ${stats.available_seats !== undefined ? stats.available_seats : 'Confirmed'} / ${stats.capacity || 50}</div>
+                    </div>
+                    <div style="margin-top:10px; font-size:12px; color:#64748b;">
+                        Your attendance has been recorded in the campus transport management system.
+                    </div>
+                </div>
+            `;
+            showVisitorScanStatus(successHtml, "success");
+            loadVisitorFleetSeats();
+        } else {
+            showVisitorScanStatus(`❌ ${data.message || "Failed to confirm boarding."}`, "error");
+        }
+    } catch (e) {
+        showVisitorScanStatus("❌ Network error connecting to server. Please try again.", "error");
+    } finally {
+        isVisitorSubmitting = false;
+    }
+}
+
+async function loadVisitorFleetSeats() {
+    const container = document.getElementById("visitorFleetSeatList");
+    if (!container) return;
+    try {
+        const res = await fetch("/api/visitor/buses", { cache: "no-store" });
+        const data = await res.json();
+        if (data.success && Array.isArray(data.buses) && data.buses.length > 0) {
+            container.innerHTML = data.buses.map(b => {
+                const isFull = b.is_full || b.available_seats <= 0;
+                return `
+                    <div class="route-card" style="margin-bottom:8px; padding:12px 14px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                            <div>
+                                <strong style="font-size:15px; color:#0f243e;">Bus ${escapeHTML(b.bus_number)}</strong>
+                                <span style="font-size:13px; color:#64748b; margin-left:6px;">${escapeHTML(b.route_name)}</span>
+                            </div>
+                            <span class="time-badge" style="background:${isFull ? '#fee2e2' : '#dcfce7'}; color:${isFull ? '#b91c1c' : '#15803d'}; font-weight:800; font-size:11px;">
+                                ${isFull ? '🚨 BUS FULL' : '✅ ' + b.available_seats + ' SEATS AVAILABLE'}
+                            </span>
+                        </div>
+                        <div style="margin-top:8px; font-size:12px; color:#475569; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+                            <div>
+                                Capacity: <strong>${b.capacity}</strong> &bull; 
+                                Occupied: <strong>${b.total_occupancy}</strong> 
+                                <span style="color:#64748b;">(Reg: ${b.registered_occupancy}, Visitors: ${b.total_visitors})</span>
+                            </div>
+                            <button type="button" class="btn-action" onclick="document.getElementById('visitorQrInput').value='${escapeHTML(b.bus_number)}'; document.getElementById('visitorNameInput').focus();" style="padding:4px 10px; font-size:11px; cursor:pointer;">
+                                Select Bus
+                            </button>
+                        </div>
+                    </div>
+                `;
+            }).join("");
+        } else {
+            container.innerHTML = '<div style="text-align:center; padding:15px; color:#64748b;">No bus capacity data currently available.</div>';
+        }
+    } catch (e) {
+        container.innerHTML = '<div style="text-align:center; padding:15px; color:#b91c1c;">Unable to load bus seats.</div>';
+    }
+}
+
 document.addEventListener('DOMContentLoaded', function () {
     populateLiveTrackingDropdown();
     loadVisitorNotices();
@@ -380,6 +750,7 @@ document.addEventListener('DOMContentLoaded', function () {
             grid.classList.add('portal-single-view');
             if (welcome) welcome.hidden = true;
             const heading = (box.querySelector('.box-title')?.textContent || '').trim().toLowerCase();
+            if (heading.includes('board') && typeof loadVisitorFleetSeats === 'function') loadVisitorFleetSeats();
             if (heading.includes('morning') && typeof loadMorningBuses === 'function') loadMorningBuses();
             if (heading.includes('bus routes') && typeof loadRoutesWithStops === 'function') loadRoutesWithStops();
             if (heading.includes('return bus') && typeof loadReturnBuses === 'function') loadReturnBuses();

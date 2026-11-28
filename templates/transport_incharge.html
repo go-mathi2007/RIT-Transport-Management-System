@@ -437,19 +437,40 @@
             <button class="btn-action btn-ack" onclick="loadSeatAvailability()">🔄 Refresh Counts</button>
         </div>
 
+        <!-- BREAKDOWN BAR (FEATURE 4) -->
+        <div id="inchargeBreakdownBar" style="background:#ffffff; border:1px solid #e2e8f0; border-radius:10px; padding:12px 18px; margin-top:14px; display:flex; align-items:center; flex-wrap:wrap; gap:16px;">
+            <div style="font-size:13px; font-weight:700; color:#0f243e;">👥 Boarding Summary:</div>
+            <div style="display:flex; flex-wrap:wrap; gap:10px; font-size:12px;">
+                <span style="background:#eff6ff; border:1px solid #bfdbfe; color:#1d4ed8; padding:4px 10px; border-radius:6px; font-weight:700;">
+                    🎓 Registered: <span id="inchKpiRegistered">0</span>
+                </span>
+                <span style="background:#fef3c7; border:1px solid #fde68a; color:#b45309; padding:4px 10px; border-radius:6px; font-weight:700;">
+                    👨‍👩‍👧 Parent Visitors: <span id="inchKpiParentVis">0</span>
+                </span>
+                <span style="background:#fef9c3; border:1px solid #fef08a; color:#854d0e; padding:4px 10px; border-radius:6px; font-weight:700;">
+                    🎒 Student Visitors: <span id="inchKpiStudentVis">0</span>
+                </span>
+                <span style="background:#f0fdf4; border:1px solid #bbf7d0; color:#15803d; padding:4px 10px; border-radius:6px; font-weight:700;">
+                    ✅ Total Boarded: <span id="inchKpiTotalBoarded">0</span>
+                </span>
+            </div>
+        </div>
+
         <div class="table-wrap" style="margin-top:16px;">
             <table class="data-table">
                 <thead>
                     <tr>
                         <th>Bus Number</th>
                         <th>Route Name</th>
-                        <th>Configured Capacity</th>
+                        <th>Capacity</th>
+                        <th>Active Members</th>
+                        <th>Available Seats</th>
                         <th>Total Boarded Today</th>
                         <th>Capacity Status</th>
                     </tr>
                 </thead>
                 <tbody id="seatAvailabilityTableBody">
-                    <tr><td colspan="5" style="text-align:center; padding:20px; color:#64748b;">Loading seat availability...</td></tr>
+                    <tr><td colspan="7" style="text-align:center; padding:20px; color:#64748b;">Loading seat availability...</td></tr>
                 </tbody>
             </table>
         </div>
@@ -916,18 +937,50 @@ async function loadSeatAvailability() {
         const res = await fetch(`/api/buses/seat-availability${query}`);
         const data = await res.json();
         if (data.success && data.buses) {
+            let totalReg = 0;
+            let totalParentVis = 0;
+            let totalStudentVis = 0;
+            let totalBoarded = 0;
+
             const tbody = document.getElementById('seatAvailabilityTableBody');
             if (tbody) {
-                tbody.innerHTML = data.buses.map(b => `
+                tbody.innerHTML = data.buses.map(b => {
+                    const regCount = b.registered_boarded !== undefined ? b.registered_boarded : (b.total_boarded_today - (b.total_visitors || 0));
+                    totalReg += regCount;
+                    totalParentVis += (b.parent_visitors || 0);
+                    totalStudentVis += (b.student_visitors || 0);
+                    totalBoarded += (b.total_boarded_today || 0);
+
+                    const visitorInfo = (b.total_visitors > 0)
+                        ? `<div style="font-size:11px; color:#b45309; margin-top:2px;">(👥 ${b.total_visitors} Visitors: ${b.parent_visitors || 0} Parent, ${b.student_visitors || 0} Student)</div>`
+                        : '';
+
+                    return `
                     <tr>
                         <td><strong>Bus ${escapeHTML(b.bus_number)}</strong></td>
                         <td>${escapeHTML(b.route_name)}</td>
                         <td>${b.capacity} seats</td>
-                        <td><strong>${b.total_boarded_today}</strong> passengers<div style="font-size:11px; color:#64748b;">(🌅 ${b.morning_boarded || 0} &bull; 🌆 ${b.return_boarded || 0})</div></td>
+                        <td><strong>${b.active_members !== undefined ? b.active_members : (b.total_boarded_today || 0)}</strong> active members</td>
+                        <td><strong style="color: ${b.seats_available === 0 ? '#dc2626' : '#16a34a'};">${b.seats_available !== undefined ? b.seats_available : Math.max(0, b.capacity - b.total_boarded_today)} seats</strong></td>
+                        <td>
+                            ${b.total_boarded_today} boarded
+                            <div style="font-size:11px; color:#64748b;">(🌅 ${b.morning_boarded || 0} &bull; 🌆 ${b.return_boarded || 0})</div>
+                            ${visitorInfo}
+                        </td>
                         <td><span class="badge ${b.is_full ? 'badge-full' : 'badge-avail'}">${escapeHTML(b.status)}</span></td>
                     </tr>
-                `).join('');
+                    `;
+                }).join('');
             }
+
+            const regEl = document.getElementById('inchKpiRegistered');
+            const pvisEl = document.getElementById('inchKpiParentVis');
+            const svisEl = document.getElementById('inchKpiStudentVis');
+            const totEl = document.getElementById('inchKpiTotalBoarded');
+            if (regEl) regEl.textContent = totalReg;
+            if (pvisEl) pvisEl.textContent = totalParentVis;
+            if (svisEl) svisEl.textContent = totalStudentVis;
+            if (totEl) totEl.textContent = totalBoarded;
 
             // Bus full alerts container
             const fullContainer = document.getElementById('busFullAlertsContainer');
@@ -937,14 +990,16 @@ async function loadSeatAvailability() {
                     fullContainer.innerHTML = fullBuses.map(b => `
                         <div style="background:#fef2f2; border:1px solid #fecaca; border-left:4px solid var(--danger); border-radius:8px; padding:16px; margin-bottom:12px;">
                             <div style="display:flex; justify-content:space-between; align-items:center;">
-                                <h4 style="margin:0; color:var(--danger);">🚨 Bus ${escapeHTML(b.bus_number)} has reached maximum capacity</h4>
-                                <span class="badge badge-full">BUS FULL</span>
+                                <h4 style="margin:0; color:var(--danger); font-size:15px;">🚨 Bus ${escapeHTML(b.bus_number)} is FULL</h4>
+                                <span class="badge badge-full">CAPACITY REACHED</span>
                             </div>
-                            <p style="margin:6px 0 0; font-size:13px; color:#7f1d1d;">Route: ${escapeHTML(b.route_name)} &bull; Total Boarded Today: <strong>${b.total_boarded_today}</strong> / ${b.capacity} seats configured.</p>
+                            <p style="margin:8px 0 0; color:#1e293b; font-size:13px;">
+                                Bus ${escapeHTML(b.bus_number)} is FULL. All ${b.capacity} seats are occupied (${b.active_members !== undefined ? b.active_members : b.capacity} active registered members).
+                            </p>
                         </div>
                     `).join('');
                 } else {
-                    fullContainer.innerHTML = '<div style="background:#f0fdf4; border:1px solid #bbf7d0; border-radius:8px; padding:18px; text-align:center; color:#166534;">✅ All campus buses currently have seats available. No bus full alerts.</div>';
+                    fullContainer.innerHTML = '<div style="background:#f0fdf4; border:1px solid #bbf7d0; border-left:4px solid #16a34a; border-radius:8px; padding:16px; color:#166534; font-size:14px;">✅ All campus buses currently have seats available. No bus full alerts.</div>';
                 }
             }
         }
@@ -1133,6 +1188,7 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 </script>
 
+<script src="/static/push-notifications.js"></script>
 </body>
 </html>
 

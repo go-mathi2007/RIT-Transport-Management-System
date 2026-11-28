@@ -6,38 +6,77 @@
     <title>BusMate - Live Bus Tracking</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='modern.css') }}">
-    <!-- LEAFLET CSS -->
+    <!-- Leaflet.js Map Library -->
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 
     <style>
-        #map {
-            width: 100%;
-            height: min(72vh, 680px);
-            min-height: 480px;
-            border-radius: 16px;
-            margin-top: 18px;
-            box-shadow: 0 4px 20px rgba(8, 45, 92, 0.1);
-            border: 1px solid #cbd5e1;
-            cursor: grab;
+        :root {
+            --gmap-blue: #1a73e8;
+            --gmap-blue-dark: #1557b0;
+            --gmap-blue-light: #e8f0fe;
+            --gmap-surface: #ffffff;
+            --gmap-text: #1e293b;
+            --gmap-muted: #64748b;
+            --gmap-border: #cbd5e1;
+            --gmap-shadow: 0 4px 15px rgba(8, 45, 92, 0.08);
+            --gmap-shadow-lg: 0 8px 24px rgba(8, 45, 92, 0.15);
         }
 
-        .bus-tracking-marker {
-            filter: drop-shadow(0 4px 8px rgba(0,0,0,0.38));
-            transition: transform 0.1s linear;
+        body {
+            background-color: #f8fafc;
+            color: var(--gmap-text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            margin: 0;
+            padding: 0;
         }
 
-        .map-card-info {
-            background: #ffffff;
+        .tracking-header-card {
+            background: var(--gmap-surface);
             border-radius: 14px;
-            padding: 20px 24px;
-            margin-bottom: 18px;
+            padding: 16px 22px;
+            margin-bottom: 14px;
             border: 1px solid #e2e8f0;
-            box-shadow: 0 4px 15px rgba(8, 45, 92, 0.05);
+            box-shadow: var(--gmap-shadow);
             display: flex;
             justify-content: space-between;
             align-items: center;
             flex-wrap: wrap;
-            gap: 14px;
+            gap: 12px;
+        }
+
+        .tracking-title-wrap {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+
+        .tracking-bus-headline {
+            font-size: 22px;
+            font-weight: 800;
+            color: #082d5c;
+            margin: 0;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+
+        .bus-select-pill {
+            padding: 6px 12px;
+            font-size: 13px;
+            font-weight: 700;
+            border-radius: 20px;
+            border: 1px solid #cbd5e1;
+            background: #f1f5f9;
+            color: #082d5c;
+            cursor: pointer;
+            outline: none;
+            transition: all 0.2s ease;
+        }
+
+        .bus-select-pill:focus {
+            border-color: var(--gmap-blue);
+            box-shadow: 0 0 0 2px var(--gmap-blue-light);
         }
 
         .live-pulse-badge {
@@ -46,8 +85,10 @@
             gap: 8px;
             padding: 6px 14px;
             border-radius: 20px;
-            font-size: 13px;
+            font-size: 12px;
             font-weight: 800;
+            letter-spacing: 0.5px;
+            text-transform: uppercase;
         }
 
         .live-on {
@@ -62,50 +103,285 @@
             border: 1px solid #fecaca;
         }
 
+        .live-stale {
+            background: #fef3c7;
+            color: #b45309;
+            border: 1px solid #fde68a;
+        }
+
         .live-dot {
-            width: 10px;
-            height: 10px;
+            width: 8px;
+            height: 8px;
             border-radius: 50%;
             background: currentColor;
             display: inline-block;
         }
 
         .pulse {
-            animation: pulseAnim 1.6s infinite;
+            animation: pulseGlow 1.8s infinite;
         }
 
-        @keyframes pulseAnim {
+        @keyframes pulseGlow {
             0% { transform: scale(0.95); opacity: 0.8; }
             50% { transform: scale(1.3); opacity: 1; }
             100% { transform: scale(0.95); opacity: 0.8; }
         }
 
-        .map-stats-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-            gap: 14px;
-            margin-top: 18px;
+        /* Large, Prominent Map Container */
+        .map-wrapper {
+            position: relative;
+            width: 100%;
+            height: 75vh;
+            min-height: 560px;
+            max-height: 820px;
+            border-radius: 16px;
+            overflow: hidden;
+            border: 1px solid #cbd5e1;
+            box-shadow: 0 6px 24px rgba(8, 45, 92, 0.12);
         }
 
-        .stat-box {
+        #map {
+            width: 100%;
+            height: 100%;
+            z-index: 1;
+        }
+
+        /* Floating Controls Overlay */
+        .gmap-floating-controls {
+            position: absolute;
+            top: 14px;
+            right: 14px;
+            z-index: 1000;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .gmap-btn {
             background: #ffffff;
-            border-radius: 10px;
-            padding: 14px 18px;
-            border: 1px solid #e2e8f0;
-        }
-
-        .stat-label {
-            font-size: 11px;
+            color: #0f172a;
+            border: 1px solid #cbd5e1;
+            border-radius: 8px;
+            padding: 9px 14px;
+            font-size: 13px;
             font-weight: 700;
-            color: #64748b;
-            text-transform: uppercase;
-            margin-bottom: 4px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            transition: all 0.15s ease;
+            white-space: nowrap;
         }
 
-        .stat-val {
+        .gmap-btn:hover {
+            background: #f8fafc;
+            color: var(--gmap-blue);
+            box-shadow: 0 4px 12px rgba(0,0,0,0.2);
+        }
+
+        .gmap-btn-primary {
+            background: var(--gmap-blue);
+            color: #ffffff;
+            border-color: var(--gmap-blue-dark);
+        }
+
+        .gmap-btn-primary:hover {
+            background: var(--gmap-blue-dark);
+            color: #ffffff;
+        }
+
+        /* User Location Status Banner */
+        .gmap-user-banner {
+            position: absolute;
+            bottom: 14px;
+            left: 14px;
+            right: 14px;
+            max-width: 520px;
+            z-index: 1000;
+            background: rgba(255, 255, 255, 0.96);
+            backdrop-filter: blur(8px);
+            border: 1px solid #cbd5e1;
+            border-radius: 12px;
+            padding: 10px 16px;
+            box-shadow: var(--gmap-shadow-lg);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            font-size: 13px;
+        }
+
+        .banner-warning {
+            border-left: 4px solid #f59e0b;
+        }
+
+        .banner-error {
+            border-left: 4px solid #dc2626;
+        }
+
+        /* Original Driver/Bus Marker Image Styling */
+        .bus-tracking-marker {
+            filter: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.42));
+            transition: transform 0.1s linear;
+        }
+
+        /* Distinct User Location Radar Marker */
+        .gmap-user-pin {
+            position: relative;
+            width: 32px;
+            height: 32px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .gmap-user-halo {
+            position: absolute;
+            width: 38px;
+            height: 38px;
+            border-radius: 50%;
+            background: rgba(66, 133, 244, 0.28);
+            border: 1.5px solid rgba(66, 133, 244, 0.55);
+            animation: userRadarPulse 2.2s infinite ease-out;
+        }
+
+        .gmap-user-dot {
+            position: relative;
+            width: 15px;
+            height: 15px;
+            border-radius: 50%;
+            background: #1a73e8;
+            border: 2.5px solid #ffffff;
+            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+            z-index: 2;
+        }
+
+        @keyframes userRadarPulse {
+            0% { transform: scale(0.6); opacity: 0.9; }
+            70% { transform: scale(1.35); opacity: 0.2; }
+            100% { transform: scale(1.55); opacity: 0; }
+        }
+
+        /* Telemetry Cards Grid */
+        .telemetry-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+            gap: 16px;
+            margin-top: 16px;
+        }
+
+        .telemetry-card {
+            background: var(--gmap-surface);
+            border-radius: 14px;
+            padding: 18px 20px;
+            border: 1px solid #e2e8f0;
+            box-shadow: var(--gmap-shadow);
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .telemetry-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 1px solid #f1f5f9;
+            padding-bottom: 10px;
+        }
+
+        .telemetry-title {
             font-size: 15px;
             font-weight: 800;
             color: #082d5c;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin: 0;
+        }
+
+        .telemetry-subgrid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 12px;
+        }
+
+        .telemetry-item {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+        }
+
+        .telemetry-item-full {
+            grid-column: 1 / -1;
+        }
+
+        .telemetry-label {
+            font-size: 11px;
+            font-weight: 700;
+            color: var(--gmap-muted);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+
+        .telemetry-val {
+            font-size: 14px;
+            font-weight: 700;
+            color: #1e293b;
+        }
+
+        .telemetry-val.mono {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 13px;
+        }
+
+        .telemetry-footer {
+            border-top: 1px solid #f1f5f9;
+            padding-top: 10px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+
+        .btn-gmaps {
+            background: #ffffff;
+            color: var(--gmap-blue);
+            border: 1.5px solid var(--gmap-blue);
+            border-radius: 8px;
+            padding: 7px 14px;
+            font-size: 12px;
+            font-weight: 700;
+            text-decoration: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            transition: all 0.15s ease;
+        }
+
+        .btn-gmaps:hover {
+            background: var(--gmap-blue-light);
+            border-color: var(--gmap-blue-dark);
+            color: var(--gmap-blue-dark);
+        }
+
+        @media (max-width: 768px) {
+            .map-wrapper {
+                height: 65vh;
+                min-height: 440px;
+            }
+            .telemetry-subgrid {
+                grid-template-columns: 1fr;
+            }
+            .gmap-floating-controls {
+                top: 10px;
+                right: 10px;
+            }
+            .gmap-btn {
+                padding: 7px 11px;
+                font-size: 12px;
+            }
         }
     </style>
 </head>
@@ -129,12 +405,18 @@
     </div>
 </header>
 
-<main class="container" style="padding-top:20px; padding-bottom:50px;">
+<main class="container" style="max-width: 1440px; padding-top:16px; padding-bottom:40px;">
 
-    <div class="map-card-info">
-        <div>
-            <h2 style="font-size:22px; color:#082d5c; margin-bottom:4px;" id="busTrackingTitle">Tracking Bus Location</h2>
-            <p style="font-size:13px; color:#64748b; margin:0;" id="busDriverInfo">Connecting to live bus satellite feed...</p>
+    <!-- TOP HEADER WITH BUS SWITCHER -->
+    <div class="tracking-header-card">
+        <div class="tracking-title-wrap">
+            <h2 class="tracking-bus-headline">
+                <span id="busTrackingTitle">Live Bus Tracking</span>
+                <select id="busSelector" class="bus-select-pill" onchange="switchTrackedBus(this.value)">
+                    <option value="">Select Bus...</option>
+                </select>
+            </h2>
+            <p style="font-size:13px; color:#64748b; margin:0;" id="busDriverInfo">Connecting to satellite feed...</p>
         </div>
         <div id="liveStatusContainer">
             <span class="live-pulse-badge live-off" id="liveBadge">
@@ -143,38 +425,132 @@
         </div>
     </div>
 
-    <!-- LEAFLET MAP -->
-    <div id="map"></div>
+    <!-- PROMINENT HIGH-VISIBILITY MAP -->
+    <div class="map-wrapper">
+        <div id="map"></div>
+
+        <!-- Floating Quick Action Controls -->
+        <div class="gmap-floating-controls">
+            <button type="button" class="gmap-btn" onclick="recenterBus()" id="btnRecenterBus" title="Center map on Bus">
+                🚌 Focus Bus
+            </button>
+            <button type="button" class="gmap-btn" onclick="recenterUser()" id="btnRecenterUser" title="Center map on My Location">
+                🎯 My Location
+            </button>
+            <button type="button" class="gmap-btn" onclick="fitBothBounds()" id="btnFitBoth" title="Fit both Bus and My Location in view">
+                🗺️ Fit Both
+            </button>
+        </div>
+
+        <!-- User Location Status / Permission Banner -->
+        <div class="gmap-user-banner" id="userLocationBanner" style="display:none;">
+            <div style="display:flex; align-items:center; gap:8px;">
+                <span style="font-size:16px;" id="userBannerIcon">📍</span>
+                <span id="userBannerText" style="color:#334155; font-weight:600;">Location permission is disabled. Allow location access to see your current location.</span>
+            </div>
+            <button type="button" class="gmap-btn gmap-btn-primary" id="btnRequestGeo" onclick="requestUserLocation(true)" style="padding:5px 12px; font-size:12px;">
+                Enable Location
+            </button>
+        </div>
+    </div>
+
     <p style="font-size:12px; color:#64748b; margin-top:8px;">
-        💡 <em>The custom bus tracking pin smoothly moves along the road between actual received GPS coordinates. Tap the pin for live driver and route details.</em>
+        💡 <em>Bus marker displays original orange-red pin with live driver position. User location appears as a blue radar dot only after permission is granted. Tap any marker to view details and open directly in Google Maps.</em>
     </p>
 
-    <!-- REAL-TIME TELEMETRY STATS -->
-    <div class="map-stats-grid">
-        <div class="stat-box">
-            <div class="stat-label">Assigned Route</div>
-            <div class="stat-val" id="statRoute">---</div>
+    <!-- LIVE TELEMETRY PANELS (DRIVER + USER) -->
+    <div class="telemetry-grid">
+
+        <!-- 1. DRIVER / BUS TELEMETRY CARD -->
+        <div class="telemetry-card">
+            <div class="telemetry-header">
+                <h3 class="telemetry-title">
+                    <span>🚌</span> Driver & Bus Telemetry
+                </h3>
+                <span class="live-pulse-badge live-off" id="cardDriverStatusBadge" style="font-size:11px; padding:3px 10px;">OFFLINE</span>
+            </div>
+
+            <div class="telemetry-subgrid">
+                <div class="telemetry-item">
+                    <span class="telemetry-label">Assigned Route</span>
+                    <span class="telemetry-val" id="statRoute">---</span>
+                </div>
+                <div class="telemetry-item">
+                    <span class="telemetry-label">Assigned Driver</span>
+                    <span class="telemetry-val" id="statDriverName">---</span>
+                </div>
+                <div class="telemetry-item">
+                    <span class="telemetry-label">Latitude</span>
+                    <span class="telemetry-val mono" id="statLat">---</span>
+                </div>
+                <div class="telemetry-item">
+                    <span class="telemetry-label">Longitude</span>
+                    <span class="telemetry-val mono" id="statLng">---</span>
+                </div>
+                <div class="telemetry-item telemetry-item-full">
+                    <span class="telemetry-label">Resolved Landmark / Location Name</span>
+                    <span class="telemetry-val" id="statLocationName" style="color:#0f172a;">---</span>
+                </div>
+                <div class="telemetry-item">
+                    <span class="telemetry-label">Last GPS Fix (IST)</span>
+                    <span class="telemetry-val" id="statUpdated" style="font-size:12px;">---</span>
+                </div>
+                <div class="telemetry-item">
+                    <span class="telemetry-label">Trip Status</span>
+                    <span class="telemetry-val" id="statTripStatus">---</span>
+                </div>
+            </div>
+
+            <div class="telemetry-footer">
+                <span style="font-size:11px; color:#64748b;">Live updates refresh every ~1.2s</span>
+                <a href="#" id="linkDriverGmaps" target="_blank" rel="noopener noreferrer" class="btn-gmaps" style="display:none;">
+                    🗺️ Open in Google Maps
+                </a>
+            </div>
         </div>
-        <div class="stat-box">
-            <div class="stat-label">Trip Status</div>
-            <div class="stat-val" id="statTripStatus">---</div>
+
+        <!-- 2. USER LOCATION TELEMETRY CARD -->
+        <div class="telemetry-card">
+            <div class="telemetry-header">
+                <h3 class="telemetry-title">
+                    <span>📍</span> My Location (User GPS)
+                </h3>
+                <span class="live-pulse-badge live-off" id="cardUserStatusBadge" style="font-size:11px; padding:3px 10px;">SEEKING GPS</span>
+            </div>
+
+            <div class="telemetry-subgrid">
+                <div class="telemetry-item">
+                    <span class="telemetry-label">My Latitude</span>
+                    <span class="telemetry-val mono" id="statUserLat">---</span>
+                </div>
+                <div class="telemetry-item">
+                    <span class="telemetry-label">My Longitude</span>
+                    <span class="telemetry-val mono" id="statUserLng">---</span>
+                </div>
+                <div class="telemetry-item telemetry-item-full">
+                    <span class="telemetry-label">Approximate Landmark / Address</span>
+                    <span class="telemetry-val" id="statUserLocationName" style="color:#0f172a;">Location permission is disabled</span>
+                </div>
+                <div class="telemetry-item">
+                    <span class="telemetry-label">Last Location Fix</span>
+                    <span class="telemetry-val" id="statUserUpdated" style="font-size:12px;">---</span>
+                </div>
+                <div class="telemetry-item">
+                    <span class="telemetry-label">Privacy Safeguard</span>
+                    <span class="telemetry-val" style="font-size:12px; color:#15803d;">🔒 Private to Device</span>
+                </div>
+            </div>
+
+            <div class="telemetry-footer">
+                <button type="button" class="gmap-btn" onclick="recenterUser()" style="padding:6px 12px; font-size:12px;">
+                    🎯 Center on Me
+                </button>
+                <a href="#" id="linkUserGmaps" target="_blank" rel="noopener noreferrer" class="btn-gmaps" style="display:none;">
+                    🗺️ Open in Google Maps
+                </a>
+            </div>
         </div>
-        <div class="stat-box">
-            <div class="stat-label">GPS Latitude</div>
-            <div class="stat-val" id="statLat" style="font-family:monospace;">---</div>
-        </div>
-        <div class="stat-box">
-            <div class="stat-label">GPS Longitude</div>
-            <div class="stat-val" id="statLng" style="font-family:monospace;">---</div>
-        </div>
-        <div class="stat-box">
-            <div class="stat-label">Last GPS Fix</div>
-            <div class="stat-val" id="statUpdated">---</div>
-        </div>
-        <div class="stat-box" style="grid-column: 1 / -1;">
-            <div class="stat-label">Resolved Landmark / Location Name</div>
-            <div class="stat-val" id="statLocationName" style="font-size:14px; font-weight:600;">---</div>
-        </div>
+
     </div>
 
 </main>
@@ -183,17 +559,34 @@
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 
 <script>
+// ============================================================
+// BUSMATE LIVE MAP TRACKING ENGINE
+// ============================================================
 let map = null;
 let busMarker = null;
+let userMarker = null;
+let routePolyline = null;
+let routeOutline = null;
+
 let busNumber = null;
-let currentPos = null;
+let currentBusCoords = null;
+let currentUserCoords = null;
 let animFrameId = null;
-let firstFix = true;
 let isTrackingActive = false;
 
-const params = new URLSearchParams(window.location.search);
-busNumber = params.get("bus") ? params.get("bus").trim().toUpperCase() : null;
+// User geolocation tracking state
+let userWatchId = null;
+let lastGeocodedUserPos = null;
+let lastGeocodeTime = 0;
+let userAddressCache = {};
 
+// Parse query params
+const urlParams = new URLSearchParams(window.location.search);
+busNumber = urlParams.get("bus") ? urlParams.get("bus").trim().toUpperCase() : null;
+
+// ============================================================
+// INITIALIZATION
+// ============================================================
 function initLiveMap() {
     if (typeof L === "undefined") {
         const mapContainer = document.getElementById("map");
@@ -202,42 +595,39 @@ function initLiveMap() {
                 <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100%; min-height:460px; padding:30px; text-align:center; color:#991b1b; background:#fee2e2; border-radius:16px;">
                     <h3 style="margin-bottom:8px; font-size:20px;">⚠️ Map Engine Unavailable</h3>
                     <p style="color:#7f1d1d; max-width:520px; font-size:14px; line-height:1.6; margin-bottom:12px;">
-                        The Leaflet map engine could not be loaded from CDN. Please verify internet connectivity or ensure CDN access to unpkg.com.
-                    </p>
-                    <p style="color:#991b1b; font-size:12px; font-weight:700;">
-                        Live telemetry and location data will continue to update in the statistics grid below.
+                        The Leaflet map engine could not be loaded from CDN. Telemetry data continues to update in the grid below.
                     </p>
                 </div>
             `;
         }
-        updateBadge(false, "MAP LOAD ERROR");
-        const infoEl = document.getElementById("busDriverInfo");
-        if (infoEl) infoEl.textContent = "Map library CDN unavailable. Showing data in telemetry grid below.";
-
-        if (busNumber) {
-            fetchLiveLocation();
-            setInterval(fetchLiveLocation, 1200);
-        }
+        updateBadge("off", "MAP LOAD ERROR");
         return;
     }
 
-    // Default center on RIT Campus
+    // Default center: RIT Campus (13.0425, 80.0163)
     const ritCampusCoords = [13.0425, 80.0163];
     map = L.map("map", { zoomControl: true }).setView(ritCampusCoords, 14);
 
+    // OpenStreetMap clean tile layer
     const tileLayer = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
         maxZoom: 19,
-        attribution: "&copy; OpenStreetMap contributors &middot; RIT Transport"
+        attribution: "&copy; OpenStreetMap contributors &middot; RIT Transport Management"
     }).addTo(map);
 
     tileLayer.on("tileerror", function (e) {
-        console.warn("Map tile load warning (offline network):", e);
+        console.warn("Tile load error (offline / network issue):", e);
     });
 
+    // Populate bus fleet dropdown
+    loadBusFleetDropdown();
+
+    // Start user location tracking (without drawing any default/fabricated markers or lines)
+    requestUserLocation(false);
+
     if (!busNumber) {
-        document.getElementById("busTrackingTitle").textContent = "No Bus Specified";
-        document.getElementById("busDriverInfo").textContent = "Please select a bus from your portal to track.";
-        updateBadge(false, "NO BUS SELECTED");
+        document.getElementById("busTrackingTitle").textContent = "Select a Bus to Track";
+        document.getElementById("busDriverInfo").textContent = "Please select a bus number from the dropdown above or your portal.";
+        updateBadge("off", "NO BUS SELECTED");
         return;
     }
 
@@ -246,46 +636,309 @@ function initLiveMap() {
     setInterval(fetchLiveLocation, 1200);
 }
 
-// Smooth coordinate interpolation along the road (requestAnimationFrame with quad easing)
-function animateMarker(fromCoord, toCoord, duration) {
-    if (!busMarker) return;
-    if (animFrameId) cancelAnimationFrame(animFrameId);
+// ============================================================
+// BUS FLEET DROPDOWN
+// ============================================================
+async function loadBusFleetDropdown() {
+    try {
+        const res = await fetch("/api/buses");
+        const data = await res.json();
+        if (data.success && Array.isArray(data.buses)) {
+            const select = document.getElementById("busSelector");
+            select.innerHTML = '<option value="">Select Bus...</option>';
+            data.buses.forEach(b => {
+                const opt = document.createElement("option");
+                opt.value = b.bus_number;
+                opt.textContent = `Bus ${b.bus_number} (${b.route_name || 'Route'})`;
+                if (busNumber && b.bus_number.toUpperCase() === busNumber.toUpperCase()) {
+                    opt.selected = true;
+                }
+                select.appendChild(opt);
+            });
+        }
+    } catch (e) {
+        console.warn("Could not load fleet dropdown:", e);
+    }
+}
 
-    const start = performance.now();
+function switchTrackedBus(newBus) {
+    if (!newBus) return;
+    const clean = newBus.trim().toUpperCase();
+    if (clean === busNumber) return;
+    window.location.search = `?bus=${encodeURIComponent(clean)}`;
+}
 
-    function step(timestamp) {
-        const elapsed = timestamp - start;
-        const progress = Math.min(1, elapsed / duration);
-        // Quadratic easing out: smooth road progression
-        const ease = progress * (2 - progress);
+// ============================================================
+// USER GEOLOCATION TRACKING (CORRECTED & PRIVACY SAFEGUARDED)
+// ============================================================
+function requestUserLocation(userInitiated) {
+    const banner = document.getElementById("userLocationBanner");
+    const bannerText = document.getElementById("userBannerText");
+    const bannerBtn = document.getElementById("btnRequestGeo");
 
-        const lat = fromCoord[0] + (toCoord[0] - fromCoord[0]) * ease;
-        const lng = fromCoord[1] + (toCoord[1] - fromCoord[1]) * ease;
+    // Clear any previous user marker if re-requesting
+    clearUserLocationState();
 
-        busMarker.setLatLng([lat, lng]);
+    if (!("geolocation" in navigator)) {
+        if (banner) {
+            banner.className = "gmap-user-banner banner-warning";
+            banner.style.display = "flex";
+            bannerText.textContent = "Browser geolocation is not supported on this device.";
+            bannerBtn.style.display = "none";
+        }
+        updateUserBadge("off", "UNSUPPORTED");
+        document.getElementById("statUserLocationName").textContent = "Geolocation not supported";
+        return;
+    }
+
+    // Check secure context (HTTPS or localhost)
+    if (window.isSecureContext === false && window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1") {
+        if (banner) {
+            banner.className = "gmap-user-banner banner-warning";
+            banner.style.display = "flex";
+            bannerText.textContent = "Location requires a secure connection (HTTPS) or localhost.";
+            bannerBtn.style.display = "none";
+        }
+        updateUserBadge("off", "INSECURE HTTP");
+        document.getElementById("statUserLocationName").textContent = "HTTPS required for browser GPS";
+        return;
+    }
+
+    updateUserBadge("stale", "SEEKING GPS");
+    if (banner) {
+        banner.className = "gmap-user-banner";
+        banner.style.display = "flex";
+        bannerText.textContent = "Acquiring your location...";
+        bannerBtn.style.display = "none";
+    }
+
+    if (userWatchId !== null) {
+        navigator.geolocation.clearWatch(userWatchId);
+        userWatchId = null;
+    }
+
+    userWatchId = navigator.geolocation.watchPosition(
+        onUserLocationSuccess,
+        onUserLocationError,
+        {
+            enableHighAccuracy: true,
+            timeout: 12000,
+            maximumAge: 5000
+        }
+    );
+}
+
+function onUserLocationSuccess(position) {
+    if (!position || !position.coords) return;
+
+    const lat = position.coords.latitude;
+    const lng = position.coords.longitude;
+
+    // Strict validation: do not use null, 0, or fabricated coordinates
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || (Math.abs(lat) < 0.001 && Math.abs(lng) < 0.001)) {
+        onUserLocationError({ code: 2, message: "Invalid GPS coordinates received" });
+        return;
+    }
+
+    currentUserCoords = [lat, lng];
+    const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+    // Update telemetry card
+    document.getElementById("statUserLat").textContent = lat.toFixed(6);
+    document.getElementById("statUserLng").textContent = lng.toFixed(6);
+    document.getElementById("statUserUpdated").textContent = nowStr;
+
+    updateUserBadge("on", "GPS ACTIVE");
+
+    // Hide banner once location successfully acquired
+    const banner = document.getElementById("userLocationBanner");
+    if (banner) banner.style.display = "none";
+
+    // Enable Google Maps Link
+    const linkUser = document.getElementById("linkUserGmaps");
+    if (linkUser) {
+        linkUser.href = `https://www.google.com/maps?q=${lat},${lng}`;
+        linkUser.style.display = "inline-flex";
+    }
+
+    // Render distinct user location marker (pulsing blue radar dot)
+    renderUserLocationMarker(lat, lng, nowStr);
+
+    // Throttled & cached reverse geocoding for user address
+    resolveUserLocationNameThrottled(lat, lng);
+}
+
+function onUserLocationError(error) {
+    clearUserLocationState();
+
+    const banner = document.getElementById("userLocationBanner");
+    const bannerText = document.getElementById("userBannerText");
+    const bannerBtn = document.getElementById("btnRequestGeo");
+
+    let errMsg = "Location permission is disabled. Allow location access to see your current location.";
+    let badgeText = "PERMISSION DENIED";
+
+    if (error && error.code === 1) { // PERMISSION_DENIED
+        errMsg = "Location permission is disabled. Allow location access to see your current location.";
+        badgeText = "PERMISSION DENIED";
+    } else if (error && error.code === 2) { // POSITION_UNAVAILABLE
+        errMsg = "GPS location is currently unavailable on this device.";
+        badgeText = "GPS UNAVAILABLE";
+    } else if (error && error.code === 3) { // TIMEOUT
+        errMsg = "GPS request timed out. Please retry or verify device GPS.";
+        badgeText = "GPS TIMEOUT";
+    }
+
+    if (banner) {
+        banner.className = "gmap-user-banner banner-error";
+        banner.style.display = "flex";
+        bannerText.textContent = errMsg;
+        bannerBtn.style.display = "inline-flex";
+        bannerBtn.textContent = "Allow Location";
+    }
+
+    updateUserBadge("off", badgeText);
+    document.getElementById("statUserLocationName").textContent = errMsg;
+
+    // Bus tracking must continue normally regardless of user location permission
+}
+
+function clearUserLocationState() {
+    currentUserCoords = null;
+    if (userAnimFrameId) {
+        cancelAnimationFrame(userAnimFrameId);
+        userAnimFrameId = null;
+    }
+    if (userMarker && map) {
+        map.removeLayer(userMarker);
+        userMarker = null;
+    }
+    const linkUser = document.getElementById("linkUserGmaps");
+    if (linkUser) linkUser.style.display = "none";
+    document.getElementById("statUserLat").textContent = "---";
+    document.getElementById("statUserLng").textContent = "---";
+    document.getElementById("statUserUpdated").textContent = "---";
+}
+
+let userAnimFrameId = null;
+
+function animateUserMarker(targetLat, targetLng, duration = 600) {
+    if (!userMarker) return;
+    if (userAnimFrameId) {
+        cancelAnimationFrame(userAnimFrameId);
+        userAnimFrameId = null;
+    }
+
+    const startPos = userMarker.getLatLng();
+    const startLat = startPos.lat;
+    const startLng = startPos.lng;
+    const startTime = performance.now();
+
+    function easeOutQuad(t) {
+        return t * (2 - t);
+    }
+
+    function step(now) {
+        const elapsed = now - startTime;
+        const progress = Math.min(elapsed / duration, 1);
+        const eased = easeOutQuad(progress);
+
+        const curLat = startLat + (targetLat - startLat) * eased;
+        const curLng = startLng + (targetLng - startLng) * eased;
+        userMarker.setLatLng([curLat, curLng]);
 
         if (progress < 1) {
-            animFrameId = requestAnimationFrame(step);
+            userAnimFrameId = requestAnimationFrame(step);
         } else {
-            currentPos = toCoord;
-            animFrameId = null;
+            userMarker.setLatLng([targetLat, targetLng]);
+            userAnimFrameId = null;
         }
     }
 
-    animFrameId = requestAnimationFrame(step);
+    userAnimFrameId = requestAnimationFrame(step);
 }
 
-function updateBadge(isLive, text) {
-    const badge = document.getElementById("liveBadge");
-    const label = document.getElementById("liveBadgeText");
-    if (isLive) {
-        badge.className = "live-pulse-badge live-on pulse";
+function renderUserLocationMarker(lat, lng, nowStr) {
+    if (!map) return;
+
+    const popupHtml = `
+        <div style="min-width:210px; font-family:sans-serif; line-height:1.5; color:#1e293b;">
+            <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #e2e8f0; padding-bottom:6px; margin-bottom:8px;">
+                <strong style="font-size:15px; color:#d81b60;">📍 My Current Location</strong>
+                <span style="font-size:10px; background:#fce7f3; color:#be185d; padding:2px 8px; border-radius:12px; font-weight:700;">USER GPS</span>
+            </div>
+            <div style="font-size:12px; margin-bottom:4px;"><strong>📍 Landmark:</strong> <span id="popupUserAddress">${document.getElementById("statUserLocationName").textContent}</span></div>
+            <div style="font-size:12px; margin-bottom:4px; font-family:monospace;"><strong>🌐 Coordinates:</strong> ${lat.toFixed(6)}, ${lng.toFixed(6)}</div>
+            <div style="font-size:12px; margin-bottom:8px;"><strong>🕒 Last Fix:</strong> ${nowStr}</div>
+            <a href="https://www.google.com/maps?q=${lat},${lng}" target="_blank" rel="noopener noreferrer" style="display:inline-flex; align-items:center; gap:6px; background:#d81b60; color:#ffffff; padding:6px 12px; border-radius:6px; font-size:12px; font-weight:600; text-decoration:none;">
+                🗺️ Open in Google Maps
+            </a>
+        </div>
+    `;
+
+    if (!userMarker) {
+        const userPinIcon = L.icon({
+            iconUrl: "/static/user-location-pin.png",
+            iconSize: [52, 60],
+            iconAnchor: [26, 58],
+            popupAnchor: [0, -54],
+            className: "user-tracking-marker"
+        });
+
+        userMarker = L.marker([lat, lng], {
+            icon: userPinIcon,
+            zIndexOffset: 500,
+            title: "My Current Location"
+        }).addTo(map);
+
+        userMarker.bindPopup(popupHtml, { maxWidth: 280, autoPan: true });
     } else {
-        badge.className = "live-pulse-badge live-off";
+        animateUserMarker(lat, lng, 600);
+        userMarker.setPopupContent(popupHtml);
     }
-    label.textContent = text;
 }
 
+// Throttled reverse-geocoding for user position (max 1 call per 30s or >50m movement)
+async function resolveUserLocationNameThrottled(lat, lng) {
+    const now = Date.now();
+    const cacheKey = `${lat.toFixed(3)},${lng.toFixed(3)}`;
+
+    if (userAddressCache[cacheKey]) {
+        updateUserAddressDisplay(userAddressCache[cacheKey]);
+        return;
+    }
+
+    if (lastGeocodedUserPos) {
+        const distMeters = getDistanceMeters(lastGeocodedUserPos[0], lastGeocodedUserPos[1], lat, lng);
+        if (distMeters < 50 && (now - lastGeocodeTime) < 30000) {
+            return;
+        }
+    }
+
+    lastGeocodedUserPos = [lat, lng];
+    lastGeocodeTime = now;
+
+    try {
+        const res = await fetch(`/api/reverse-geocode?lat=${lat}&lng=${lng}`);
+        const data = await res.json();
+        const place = (data.success && data.location_name) ? data.location_name : "Approximate GPS Landmark";
+        userAddressCache[cacheKey] = place;
+        updateUserAddressDisplay(place);
+    } catch (e) {
+        updateUserAddressDisplay("Location name resolving...");
+    }
+}
+
+function updateUserAddressDisplay(name) {
+    const el = document.getElementById("statUserLocationName");
+    if (el) el.textContent = name;
+    const popEl = document.getElementById("popupUserAddress");
+    if (popEl) popEl.textContent = name;
+}
+
+// ============================================================
+// DRIVER LIVE LOCATION FETCH & SMOOTH ANIMATION
+// ============================================================
 async function fetchLiveLocation() {
     if (!busNumber) return;
 
@@ -294,8 +947,10 @@ async function fetchLiveLocation() {
         const data = await res.json();
 
         if (!data.success) {
-            updateBadge(false, "BUS NOT FOUND");
+            updateBadge("off", "BUS NOT FOUND");
             document.getElementById("busDriverInfo").textContent = data.message || "Bus not found in system.";
+            updateDriverCardStatus("off", "NOT FOUND");
+            clearRoutePolyline();
             return;
         }
 
@@ -303,19 +958,27 @@ async function fetchLiveLocation() {
 
         if (!data.location_shared) {
             isTrackingActive = false;
-            updateBadge(false, "OFFLINE / NOT SHARING");
+            updateBadge("off", "OFFLINE / NOT SHARING");
+            updateDriverCardStatus("off", "OFFLINE");
             document.getElementById("busDriverInfo").textContent = "Driver has not started location sharing or trip is completed.";
             document.getElementById("statTripStatus").textContent = data.bus_status ? data.bus_status.replace("_", " ") : "OFFLINE";
             document.getElementById("statLat").textContent = "---";
             document.getElementById("statLng").textContent = "---";
-            document.getElementById("statUpdated").textContent = data.updated_at ? `Last active: ${data.updated_at}` : "Waiting for driver GPS...";
+            document.getElementById("statUpdated").textContent = data.updated_at ? `Last active: ${data.updated_at} (IST)` : "Waiting for driver GPS...";
             document.getElementById("statLocationName").textContent = "Location unavailable (Driver offline)";
+
+            const linkDriver = document.getElementById("linkDriverGmaps");
+            if (linkDriver) linkDriver.style.display = "none";
+
+            // Clear route polyline when driver is offline
+            clearRoutePolyline();
+
             if (busMarker) {
                 const offlinePopup = `
-                    <div style="min-width:190px; font-family:sans-serif; line-height:1.55; color:#1e293b;">
+                    <div style="min-width:200px; font-family:sans-serif; line-height:1.55; color:#1e293b;">
                         <div style="border-bottom:1px solid #e2e8f0; padding-bottom:6px; margin-bottom:8px;">
                             <strong style="font-size:15px; color:#082d5c;">🚌 Bus ${escapeHtml(busNumber)}</strong>
-                            <div style="color:#b91c1c; font-weight:800; font-size:11px; margin-top:2px;">○ OFFLINE / NOT SHARING</div>
+                            <div style="color:#b91c1c; font-weight:700; font-size:11px; margin-top:2px;">○ OFFLINE / NOT SHARING</div>
                         </div>
                         <div style="font-size:12px; color:#64748b;">${escapeHtml(data.route_name || '')}</div>
                         <div style="font-size:12px; margin-top:4px; color:#475569;">Driver is currently offline or trip has completed.</div>
@@ -328,53 +991,78 @@ async function fetchLiveLocation() {
 
         // Live location active
         isTrackingActive = true;
-        updateBadge(true, "LIVE GPS ACTIVE");
-
         const lat = parseFloat(data.latitude);
         const lng = parseFloat(data.longitude);
 
-        if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        if (!Number.isFinite(lat) || !Number.isFinite(lng) || (Math.abs(lat) < 0.001 && Math.abs(lng) < 0.001)) {
             document.getElementById("busDriverInfo").textContent = "Received invalid GPS coordinates.";
             return;
         }
 
         const newCoord = [lat, lng];
 
+        // Check GPS staleness
+        const isStale = isGpsDataStale(data.updated_at);
+        if (isStale) {
+            updateBadge("stale", "GPS STALE (>90s)");
+            updateDriverCardStatus("stale", "STALE GPS");
+        } else {
+            updateBadge("on", "LIVE GPS ACTIVE");
+            updateDriverCardStatus("on", "LIVE ACTIVE");
+        }
+
         document.getElementById("statLat").textContent = lat.toFixed(6);
         document.getElementById("statLng").textContent = lng.toFixed(6);
-        document.getElementById("statUpdated").textContent = data.updated_at || "Just now";
+        document.getElementById("statUpdated").textContent = data.updated_at ? `${data.updated_at} (IST)` : "Just now";
         document.getElementById("statTripStatus").textContent = data.bus_status ? data.bus_status.replace("_", " ") : "ON ROUTE";
 
         const driverText = data.driver_name ? `Driver: ${escapeHtml(data.driver_name)} ${data.driver_phone ? `(${escapeHtml(data.driver_phone)})` : ''}` : "Driver sharing active";
         document.getElementById("busDriverInfo").textContent = driverText;
+        document.getElementById("statDriverName").textContent = data.driver_name ? `${data.driver_name} ${data.driver_phone ? `(${data.driver_phone})` : ''}` : "Assigned Driver";
 
         const locationName = data.location_name || data.current_location || (data.location_shared ? 'Location name unavailable' : 'Offline');
         document.getElementById("statLocationName").textContent = locationName;
 
-        const liveStatusHtml = '<span style="color:#15803d; font-weight:800;">● LIVE ACTIVE</span>';
+        // Update Google Maps Link using latest valid coordinates
+        const linkDriver = document.getElementById("linkDriverGmaps");
+        if (linkDriver) {
+            linkDriver.href = `https://www.google.com/maps?q=${lat},${lng}`;
+            linkDriver.style.display = "inline-flex";
+        }
+
+        // Render Blue Route Polyline ONLY when valid track data exists
+        renderRoutePolyline(data.history, newCoord);
+
+        // Marker Popup HTML
+        const liveBadgeStyle = isStale ? 'color:#b45309; font-weight:700;' : 'color:#15803d; font-weight:800;';
+        const liveBadgeText = isStale ? '⚠️ STALE GPS' : '● LIVE ACTIVE';
 
         const popupContent = `
-            <div style="min-width:210px; font-family:sans-serif; line-height:1.55; color:#1e293b;">
+            <div style="min-width:220px; font-family:sans-serif; line-height:1.55; color:#1e293b;">
                 <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #e2e8f0; padding-bottom:6px; margin-bottom:8px;">
                     <strong style="font-size:16px; color:#082d5c;">🚌 Bus ${escapeHtml(data.bus_number)}</strong>
-                    <span style="font-size:11px;">${liveStatusHtml}</span>
+                    <span style="font-size:11px; ${liveBadgeStyle}">${liveBadgeText}</span>
                 </div>
                 <div style="font-size:12px; color:#64748b; margin-bottom:6px;">${escapeHtml(data.route_name || 'Campus Route')}</div>
                 <div style="font-size:12px; margin-bottom:3px;"><strong>👨‍✈️ Driver:</strong> ${escapeHtml(data.driver_name || 'Assigned Driver')}</div>
                 ${data.driver_phone ? `<div style="font-size:12px; margin-bottom:3px;"><strong>📞 Phone:</strong> ${escapeHtml(data.driver_phone)}</div>` : ''}
                 <div style="font-size:12px; margin-bottom:3px;"><strong>📍 Location:</strong> ${escapeHtml(locationName)}</div>
-                <div style="font-size:12px; margin-bottom:3px; font-family:monospace;"><strong>🌐 Coordinates:</strong> ${lat.toFixed(5)}, ${lng.toFixed(5)}</div>
-                <div style="font-size:12px; margin-bottom:3px;"><strong>🕒 Last Fix:</strong> ${escapeHtml(data.updated_at || 'Just now')}</div>
-                <div style="font-size:12px;"><strong>🚦 Status:</strong> ${escapeHtml(data.bus_status ? data.bus_status.replace('_', ' ') : 'ON ROUTE')}</div>
+                <div style="font-size:12px; margin-bottom:3px; font-family:monospace;"><strong>🌐 Coordinates:</strong> ${lat.toFixed(6)}, ${lng.toFixed(6)}</div>
+                <div style="font-size:12px; margin-bottom:3px;"><strong>🕒 Last Fix (IST):</strong> ${escapeHtml(data.updated_at ? `${data.updated_at} (IST)` : 'Just now')}</div>
+                <div style="font-size:12px; margin-bottom:8px;"><strong>🚦 Status:</strong> ${escapeHtml(data.bus_status ? data.bus_status.replace('_', ' ') : 'ON ROUTE')}</div>
+                <a href="https://www.google.com/maps?q=${lat},${lng}" target="_blank" rel="noopener noreferrer" style="display:inline-flex; align-items:center; gap:6px; background:#1a73e8; color:#ffffff; padding:6px 12px; border-radius:6px; font-size:12px; font-weight:600; text-decoration:none;">
+                    🗺️ Open in Google Maps
+                </a>
             </div>
         `;
 
+        // STRICT REQUIREMENT #2: Restore Original Driver Marker Image (bus-tracking-pin.png)
         if (!busMarker) {
             const busIcon = L.icon({
                 iconUrl: "/static/bus-tracking-pin.png",
-                iconSize: [64, 74],
-                iconAnchor: [32, 70],
-                popupAnchor: [0, -64],
+                iconSize: [58, 68],
+                iconAnchor: [29, 66],
+                popupAnchor: [0, -62],
                 className: "bus-tracking-marker"
             });
 
@@ -384,31 +1072,251 @@ async function fetchLiveLocation() {
                 title: `Bus ${data.bus_number}`
             }).addTo(map);
 
-            busMarker.bindPopup(popupContent, { maxWidth: 280, autoPan: true });
-            currentPos = newCoord;
-            map.setView(newCoord, 16);
-            firstFix = false;
+            busMarker.bindPopup(popupContent, { maxWidth: 300, autoPan: true });
+            currentBusCoords = newCoord;
+            map.setView(newCoord, 15);
         } else {
             busMarker.setPopupContent(popupContent);
-            const dist = map.distance(L.latLng(currentPos || newCoord), L.latLng(newCoord));
-            if (dist > 0.5 && dist < 10000) {
-                animateMarker(currentPos, newCoord, 950);
-            } else if (dist >= 10000) {
+
+            // Smooth marker movement via requestAnimationFrame (cancelling any prior pending frame)
+            const dist = getDistanceMeters(currentBusCoords[0], currentBusCoords[1], newCoord[0], newCoord[1]);
+            if (dist > 0.5 && dist < 10000 && !isStale) {
+                animateMarker(currentBusCoords, newCoord, 950);
+            } else {
+                if (animFrameId) {
+                    cancelAnimationFrame(animFrameId);
+                    animFrameId = null;
+                }
                 busMarker.setLatLng(newCoord);
-                currentPos = newCoord;
+                currentBusCoords = newCoord;
             }
 
+            // Auto-pan if drifting outside current view
             const mapCenter = map.getCenter();
-            if (mapCenter && map.distance(mapCenter, L.latLng(newCoord)) > 500) {
+            if (mapCenter && map.distance(mapCenter, L.latLng(newCoord)) > 700) {
                 map.panTo(newCoord, { animate: true, duration: 0.7 });
             }
         }
     } catch (e) {
         console.error("Tracking update network error:", e);
-        updateBadge(false, "NETWORK ERROR");
+        updateBadge("off", "NETWORK ERROR");
         const infoEl = document.getElementById("busDriverInfo");
-        if (infoEl) infoEl.textContent = "⚠️ Network error connecting to server. Please check Wi-Fi connection.";
+        if (infoEl) infoEl.textContent = "⚠️ Network error connecting to satellite feed. Retrying...";
     }
+}
+
+// Smooth marker interpolation along road (requestAnimationFrame with quad ease-out)
+function animateMarker(fromCoord, toCoord, duration) {
+    if (!busMarker) return;
+    if (animFrameId) {
+        cancelAnimationFrame(animFrameId);
+        animFrameId = null;
+    }
+
+    const start = performance.now();
+
+    function step(timestamp) {
+        const elapsed = timestamp - start;
+        const progress = Math.min(1, elapsed / duration);
+        // Quadratic ease-out: smooth progression
+        const ease = progress * (2 - progress);
+
+        const lat = fromCoord[0] + (toCoord[0] - fromCoord[0]) * ease;
+        const lng = fromCoord[1] + (toCoord[1] - fromCoord[1]) * ease;
+
+        busMarker.setLatLng([lat, lng]);
+
+        if (progress < 1) {
+            animFrameId = requestAnimationFrame(step);
+        } else {
+            currentBusCoords = toCoord;
+            animFrameId = null;
+        }
+    }
+
+    animFrameId = requestAnimationFrame(step);
+}
+
+// ============================================================
+// BLUE ROUTE POLYLINE (ONLY WHEN VALID ROUTE TRACK EXISTS)
+// ============================================================
+function renderRoutePolyline(history, currentCoord) {
+    if (!map) return;
+
+    const latlngs = [];
+    if (Array.isArray(history) && history.length > 0) {
+        let prev = null;
+        history.forEach(h => {
+            const hLat = parseFloat(h.latitude);
+            const hLng = parseFloat(h.longitude);
+            if (Number.isFinite(hLat) && Number.isFinite(hLng) && !(Math.abs(hLat) < 0.001 && Math.abs(hLng) < 0.001)) {
+                // Filter out anomalous teleportation spikes (> 15 km jump between consecutive points)
+                if (prev) {
+                    const jumpMeters = getDistanceMeters(prev[0], prev[1], hLat, hLng);
+                    if (jumpMeters > 15000) return;
+                }
+                prev = [hLat, hLng];
+                latlngs.push(prev);
+            }
+        });
+    }
+
+    if (currentCoord && Number.isFinite(currentCoord[0]) && Number.isFinite(currentCoord[1])) {
+        if (latlngs.length > 0) {
+            const last = latlngs[latlngs.length - 1];
+            if (getDistanceMeters(last[0], last[1], currentCoord[0], currentCoord[1]) <= 15000) {
+                latlngs.push(currentCoord);
+            }
+        } else {
+            latlngs.push(currentCoord);
+        }
+    }
+
+    // Do NOT draw a random line if insufficient track points exist
+    if (latlngs.length < 2) {
+        clearRoutePolyline();
+        return;
+    }
+
+    if (!routePolyline) {
+        // Outer dark casing
+        routeOutline = L.polyline(latlngs, {
+            color: "#1557b0",
+            weight: 8,
+            opacity: 0.35,
+            lineJoin: "round",
+            lineCap: "round"
+        }).addTo(map);
+
+        // Main clear blue route line
+        routePolyline = L.polyline(latlngs, {
+            color: "#1a73e8",
+            weight: 5,
+            opacity: 0.88,
+            smoothFactor: 1.0,
+            lineJoin: "round",
+            lineCap: "round"
+        }).addTo(map);
+    } else {
+        routeOutline.setLatLngs(latlngs);
+        routePolyline.setLatLngs(latlngs);
+    }
+}
+
+function clearRoutePolyline() {
+    if (routePolyline && map) {
+        map.removeLayer(routePolyline);
+        routePolyline = null;
+    }
+    if (routeOutline && map) {
+        map.removeLayer(routeOutline);
+        routeOutline = null;
+    }
+}
+
+// ============================================================
+// RECENTER & VIEW CONTROLS
+// ============================================================
+function recenterBus() {
+    if (currentBusCoords && map) {
+        map.setView(currentBusCoords, 16, { animate: true, duration: 0.7 });
+        if (busMarker) busMarker.openPopup();
+    }
+}
+
+function recenterUser() {
+    if (currentUserCoords && map) {
+        map.setView(currentUserCoords, 16, { animate: true, duration: 0.7 });
+        if (userMarker) userMarker.openPopup();
+    } else {
+        requestUserLocation(true);
+    }
+}
+
+function fitBothBounds() {
+    if (!map) return;
+    const points = [];
+    if (currentBusCoords) points.push(currentBusCoords);
+    if (currentUserCoords) points.push(currentUserCoords);
+
+    if (points.length === 2) {
+        const bounds = L.latLngBounds(points);
+        map.fitBounds(bounds, { padding: [60, 60], maxZoom: 16, animate: true });
+    } else if (currentBusCoords) {
+        recenterBus();
+    } else if (currentUserCoords) {
+        recenterUser();
+    }
+}
+
+// ============================================================
+// STATUS BADGES & HELPERS
+// ============================================================
+function updateBadge(type, text) {
+    const badge = document.getElementById("liveBadge");
+    const label = document.getElementById("liveBadgeText");
+    if (!badge || !label) return;
+
+    if (type === "on") {
+        badge.className = "live-pulse-badge live-on pulse";
+    } else if (type === "stale") {
+        badge.className = "live-pulse-badge live-stale";
+    } else {
+        badge.className = "live-pulse-badge live-off";
+    }
+    label.textContent = text;
+}
+
+function updateDriverCardStatus(type, text) {
+    const badge = document.getElementById("cardDriverStatusBadge");
+    if (!badge) return;
+    if (type === "on") badge.className = "live-pulse-badge live-on";
+    else if (type === "stale") badge.className = "live-pulse-badge live-stale";
+    else badge.className = "live-pulse-badge live-off";
+    badge.textContent = text;
+}
+
+function updateUserBadge(type, text) {
+    const badge = document.getElementById("cardUserStatusBadge");
+    if (!badge) return;
+    if (type === "on") badge.className = "live-pulse-badge live-on";
+    else if (type === "stale") badge.className = "live-pulse-badge live-stale";
+    else badge.className = "live-pulse-badge live-off";
+    badge.textContent = text;
+}
+
+function isGpsDataStale(updatedAtStr) {
+    if (!updatedAtStr) return true;
+    try {
+        const parts = updatedAtStr.split(" ");
+        if (parts.length < 3) return false;
+        const dParts = parts[0].split("-");
+        const tParts = parts[1].split(":");
+        const isPM = parts[2].toUpperCase() === "PM";
+        let hours = parseInt(tParts[0], 10);
+        if (isPM && hours < 12) hours += 12;
+        if (!isPM && hours === 12) hours = 0;
+
+        const updateDate = new Date(parseInt(dParts[2], 10), parseInt(dParts[1], 10) - 1, parseInt(dParts[0], 10), hours, parseInt(tParts[1], 10), parseInt(tParts[2], 10));
+        const diffSeconds = (Date.now() - updateDate.getTime()) / 1000;
+        return diffSeconds > 90;
+    } catch (e) {
+        return false;
+    }
+}
+
+function getDistanceMeters(lat1, lon1, lat2, lon2) {
+    const R = 6371e3; // metres
+    const φ1 = lat1 * Math.PI / 180;
+    const φ2 = lat2 * Math.PI / 180;
+    const Δφ = (lat2 - lat1) * Math.PI / 180;
+    const Δλ = (lon2 - lon1) * Math.PI / 180;
+
+    const a = Math.sin(Δφ/2) * Math.sin(Δφ/2) +
+              Math.cos(φ1) * Math.cos(φ2) *
+              Math.sin(Δλ/2) * Math.sin(Δλ/2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+    return R * c;
 }
 
 function escapeHtml(val) {

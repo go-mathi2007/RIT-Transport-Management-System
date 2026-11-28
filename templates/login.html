@@ -591,7 +591,20 @@
                     <!-- 4. Email Address (Feature 8: Institutional @ritchennai.edu.in & Department Subdomains) -->
                     <div class="form-group">
                         <label>Institutional College Email (@ritchennai.edu.in) <span class="required">*</span></label>
-                        <input type="email" id="regEmail" name="email" placeholder="example@cse.ritchennai.edu.in" pattern="[a-zA-Z0-9_.+-]+@(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)*[rR][iI][tT][cC][hH][eE][nN][nN][aA][iI]\.[eE][dD][uU]\.[iI][nN]" title="Please enter your official college email ending in @ritchennai.edu.in or department subdomain (e.g., example@cse.ritchennai.edu.in)" required>
+                        <div style="display:flex; gap:8px;">
+                            <input type="email" id="regEmail" name="email" placeholder="example@cse.ritchennai.edu.in" pattern="[a-zA-Z0-9_.+-]+@(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)*[rR][iI][tT][cC][hH][eE][nN][nN][aA][iI]\.[eE][dD][uU]\.[iI][nN]" title="Please enter your official college email ending in @ritchennai.edu.in or department subdomain (e.g., example@cse.ritchennai.edu.in)" required style="flex:1;">
+                            <button type="button" id="btnSendRegOtp" onclick="handleSendRegOtp()" style="padding:0 14px; background:var(--primary, #075fce); color:#fff; border:none; border-radius:8px; font-weight:600; font-size:13px; cursor:pointer; white-space:nowrap;">Send OTP</button>
+                        </div>
+                    </div>
+
+                    <!-- OTP Verification Box -->
+                    <div class="form-group full-width" id="regOtpGroup" style="display:none; background:#f8fafc; border:1px dashed #cbd5e1; border-radius:8px; padding:12px; margin-top:-6px;">
+                        <label style="font-size:12px; color:#475569; display:block; margin-bottom:6px;">Enter 6-Digit Email Verification Code <span class="required">*</span></label>
+                        <div style="display:flex; gap:8px; align-items:center;">
+                            <input type="text" id="regOtpInput" placeholder="6-digit code" maxlength="6" style="flex:1; letter-spacing:3px; font-weight:700; text-align:center; height:38px;">
+                            <button type="button" id="btnVerifyRegOtp" onclick="handleVerifyRegOtp()" style="padding:0 16px; background:#16a34a; color:#fff; border:none; border-radius:6px; font-weight:600; font-size:13px; cursor:pointer; height:38px; white-space:nowrap;">Confirm Code</button>
+                        </div>
+                        <div id="regOtpStatus" style="font-size:12px; margin-top:6px; color:#64748b;"></div>
                     </div>
 
                     <!-- 5. Mobile Number -->
@@ -742,6 +755,120 @@ let busesList = [];
 let otpCooldownTimer = null;
 let currentVerifiedContact = "";
 let currentVerifiedOtp = "";
+
+let regEmailVerified = false;
+let regVerifiedEmail = "";
+let regOtpCooldownTimer = null;
+
+function escapeHtml(str) {
+    if (!str) return '';
+    const d = document.createElement('div');
+    d.textContent = str;
+    return d.innerHTML;
+}
+
+async function handleSendRegOtp() {
+    hideAlert();
+    const emailEl = document.getElementById("regEmail");
+    const email = emailEl.value.trim().toLowerCase();
+    const btn = document.getElementById("btnSendRegOtp");
+    const statusEl = document.getElementById("regOtpStatus");
+
+    const institutionalPattern = /^[a-zA-Z0-9_.+-]+@(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)*ritchennai\.edu\.in$/i;
+    if (!email || !institutionalPattern.test(email)) {
+        showAlert("Email ID not found. Please enter a valid email ID.");
+        return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = "Verifying...";
+
+    try {
+        const res = await fetch("/api/auth/register/send-otp", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email })
+        });
+        const data = await res.json();
+        if (data.success) {
+            const isPending = data.verification_status === "PENDING";
+            showAlert(data.message || ("Verification code sent to " + email + ". Please check your inbox."), isPending ? "info" : "success");
+            document.getElementById("regOtpGroup").style.display = "block";
+            if (isPending) {
+                statusEl.textContent = "Verification pending: code dispatched to " + email + ". Please enter the 6-digit code.";
+                statusEl.style.color = "#d97706";
+            } else {
+                statusEl.textContent = "Code sent! Please enter the 6-digit code received on your email.";
+                statusEl.style.color = "#16a34a";
+            }
+            let cooldown = 60;
+            btn.textContent = `Resend (${cooldown}s)`;
+            if (regOtpCooldownTimer) clearInterval(regOtpCooldownTimer);
+            regOtpCooldownTimer = setInterval(() => {
+                cooldown--;
+                if (cooldown <= 0) {
+                    clearInterval(regOtpCooldownTimer);
+                    btn.disabled = false;
+                    btn.textContent = "Resend OTP";
+                } else {
+                    btn.textContent = `Resend (${cooldown}s)`;
+                }
+            }, 1000);
+        } else {
+            showAlert(data.message || "Email ID not found. Please enter a valid email ID.");
+            btn.disabled = false;
+            btn.textContent = "Send OTP";
+        }
+    } catch (e) {
+        showAlert("Network error sending verification code.");
+        btn.disabled = false;
+        btn.textContent = "Send OTP";
+    }
+}
+
+async function handleVerifyRegOtp() {
+    hideAlert();
+    const email = document.getElementById("regEmail").value.trim().toLowerCase();
+    const otp = document.getElementById("regOtpInput").value.trim();
+    const btn = document.getElementById("btnVerifyRegOtp");
+    const statusEl = document.getElementById("regOtpStatus");
+
+    if (!otp || otp.length !== 6) {
+        showAlert("Please enter the complete 6-digit verification code.");
+        return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = "Verifying...";
+
+    try {
+        const res = await fetch("/api/auth/register/verify-otp", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email, otp })
+        });
+        const data = await res.json();
+        if (data.success) {
+            regEmailVerified = true;
+            regVerifiedEmail = email;
+            showAlert("Email verified successfully! You can now complete registration.", "success");
+            document.getElementById("regEmail").readOnly = true;
+            document.getElementById("btnSendRegOtp").style.display = "none";
+            document.getElementById("regOtpGroup").innerHTML = '<div style="color:#16a34a; font-weight:600; font-size:13px; display:flex; align-items:center; gap:6px;"><span>✅</span> Email verified successfully (' + escapeHtml(email) + ')</div>';
+        } else {
+            showAlert(data.message || "Invalid verification code.");
+            btn.disabled = false;
+            btn.textContent = "Confirm Code";
+            statusEl.textContent = data.message || "Invalid code. Please try again.";
+            statusEl.style.color = "#dc2626";
+        }
+    } catch (e) {
+        showAlert("Network error verifying code.");
+        btn.disabled = false;
+        btn.textContent = "Confirm Code";
+    }
+}
+
 
 function showAlert(message, type = "error") {
     const alertBox = document.getElementById("authAlert");
@@ -979,7 +1106,12 @@ async function handleRegisterSubmit(e) {
     // Institutional email validation: accepts @ritchennai.edu.in and department subdomains (e.g., @cse.ritchennai.edu.in)
     const institutionalEmailPattern = /^[a-zA-Z0-9_.+-]+@(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)*ritchennai\.edu\.in$/i;
     if (!institutionalEmailPattern.test(email)) {
-        showAlert("Registration is restricted to official college email addresses ending in @ritchennai.edu.in (e.g., student@ritchennai.edu.in or student@cse.ritchennai.edu.in).");
+        showAlert("Email ID not found. Please enter a valid email ID.");
+        return;
+    }
+
+    if (!regEmailVerified || regVerifiedEmail !== email) {
+        showAlert("Please verify your institutional email address with the OTP before submitting registration.");
         return;
     }
     const department = document.getElementById("regDepartment").value;
