@@ -1877,6 +1877,30 @@ def _send_via_gmail_api(to_email, subject, text_body, html_body, to_name=None, a
                     resp_data = json.loads(resp.read().decode("utf-8"))
                     return True, resp_data.get("id", "Sent"), "GMAIL_API"
             except urllib.error.HTTPError as he:
+                if he.code == 400:
+                    # Read the error body to extract a sanitised diagnostic reason.
+                    # Never log email addresses, MIME content, or access tokens.
+                    err_status = ""
+                    err_message_prefix = ""
+                    try:
+                        err_body = he.read().decode("utf-8", errors="ignore")
+                        err_json = json.loads(err_body)
+                        err_obj = err_json.get("error") or {}
+                        err_status = err_obj.get("status", "")
+                        err_message_prefix = err_obj.get("message", "")[:80]
+                    except Exception:
+                        pass
+                    app.logger.error(
+                        f"Gmail API send HTTP 400: status={err_status!r} reason={err_message_prefix!r}"
+                    )
+                    # Only signal GMAIL_INVALID_RECIPIENT when the API response body
+                    # explicitly and reliably identifies the recipient address as invalid.
+                    # HTTP 400 more commonly indicates MIME format errors, not mailbox non-existence.
+                    _combined = (err_status + " " + err_message_prefix).lower()
+                    _recipient_keywords = ("invalid recipient", "invalidrecipient", "recipient address")
+                    if any(kw in _combined for kw in _recipient_keywords):
+                        return False, "GMAIL_INVALID_RECIPIENT", "GMAIL_API"
+                    return False, "GMAIL_SEND_400", "GMAIL_API"
                 last_error = f"Gmail API send HTTP error ({he.code})"
                 if attempt == 0 and he.code in (429, 503):
                     time.sleep(1.0)
@@ -5109,6 +5133,9 @@ def send_registration_otp(contact: str, otp: str):
     ok, msg_or_id, provider_name = send_transactional_email(contact, subject, text_body, html_body)
     if ok:
         return True, "Verification code sent to your institutional email. Valid for 10 minutes.", True
+    elif msg_or_id in ("GMAIL_INVALID_RECIPIENT", "GMAIL_SEND_400"):
+        # Pass through distinguishable internal codes so the route can respond accurately
+        return False, msg_or_id, True
     else:
         return False, f"Failed to deliver verification email: {msg_or_id}", True
 
@@ -5170,18 +5197,35 @@ def auth_register_send_otp():
     # Invalidate previous unused OTPs for this email
     conn.execute("DELETE FROM registration_otps WHERE email = ? AND is_verified = 0", (email,))
 
-    conn.execute("""
+    cur = conn.execute("""
         INSERT INTO registration_otps (email, otp_hash, attempts, is_verified, expires_at, created_at)
         VALUES (?, ?, 0, 0, ?, ?)
     """, (email, otp_hash, expires_at, created_at))
+    otp_row_id = cur.lastrowid
     conn.commit()
     conn.close()
 
     sent, msg, configured = send_registration_otp(email, otp)
     if configured and not sent:
+        # Remove only the OTP row just inserted (by its specific row ID) so the
+        # 60-second cooldown is lifted. Unrelated OTP records for other emails are unaffected.
+        try:
+            cleanup_conn = get_connection()
+            cleanup_conn.execute("DELETE FROM registration_otps WHERE id = ?", (otp_row_id,))
+            cleanup_conn.commit()
+            cleanup_conn.close()
+        except Exception as cleanup_err:
+            app.logger.warning(f"OTP row cleanup failed after send error (row {otp_row_id}): {cleanup_err}")
+        if msg == "GMAIL_INVALID_RECIPIENT":
+            # Gmail API synchronously rejected the request citing the recipient address
+            return jsonify({
+                "success": False,
+                "message": "Mail not found. Please enter a valid mail ID."
+            }), 400
+        # All other send failures (network, rate limit, 400 MIME error, 5xx) → generic message
         return jsonify({
             "success": False,
-            "message": msg,
+            "message": "Failed to deliver your verification email. Please try again.",
             "provider_configured": True
         }), 502
 
