@@ -489,8 +489,12 @@ def get_bus_boarded_count(bus_id=None, travel_date=None, service_type=None):
         query += " AND qa.bus_id = ?"
         params.append(bus_id)
     if service_type and str(service_type).strip().upper() not in ["ALL", ""]:
-        query += " AND UPPER(qa.service_type) = ?"
-        params.append(str(service_type).strip().upper())
+        st = str(service_type).strip().upper()
+        if st in ("RETURN", "EVENING"):
+            query += " AND UPPER(qa.service_type) IN ('RETURN', 'EVENING')"
+        else:
+            query += " AND UPPER(qa.service_type) = ?"
+            params.append(st)
     count = conn.execute(query, params).fetchone()["c"]
     conn.close()
     return count
@@ -514,8 +518,12 @@ def get_bus_visitor_count(bus_id=None, travel_date=None, service_type=None, visi
             query += " AND bus_id = ?"
             params.append(bus_id)
         if service_type and str(service_type).strip().upper() not in ["ALL", ""]:
-            query += " AND UPPER(service_type) = ?"
-            params.append(str(service_type).strip().upper())
+            st = str(service_type).strip().upper()
+            if st in ("RETURN", "EVENING"):
+                query += " AND UPPER(service_type) IN ('RETURN', 'EVENING')"
+            else:
+                query += " AND UPPER(service_type) = ?"
+                params.append(st)
         if visitor_type and str(visitor_type).strip():
             query += " AND LOWER(visitor_type) = ?"
             params.append(str(visitor_type).strip().lower())
@@ -535,6 +543,8 @@ def get_bus_seat_capacity_and_occupancy(bus_id, travel_date=None, service_type=N
     """
     if not travel_date:
         travel_date = get_today_date_str()
+    if not service_type or str(service_type).strip().upper() in ["", "CURRENT"]:
+        service_type = get_current_service_type()
     conn = get_connection()
     bus = conn.execute("SELECT id, bus_number, route_name, COALESCE(capacity, 50) as capacity FROM buses WHERE id = ?", (bus_id,)).fetchone()
     conn.close()
@@ -561,6 +571,37 @@ def get_bus_seat_capacity_and_occupancy(bus_id, travel_date=None, service_type=N
         "total_occupancy": total_occupancy,
         "available_seats": available_seats,
         "is_full": available_seats <= 0
+    }
+
+
+def get_authoritative_boarding_counts(bus_id=None, travel_date=None):
+    """
+    Authoritative calculation of separate Morning and Evening/Return boarding counts.
+    Strictly isolates trips so evening return scans NEVER increment morning counts, and
+    morning counts are NEVER carried forward or added into evening return counts.
+    Both student/faculty and visitor scans are included for their respective services.
+    - bus_id: specific bus ID (or None for fleet-wide total)
+    - travel_date: e.g. '28-11-2026' (defaults to today's Asia/Kolkata date)
+    """
+    if not travel_date:
+        travel_date = get_today_date_str()
+
+    morning_reg = get_bus_boarded_count(bus_id, travel_date, "MORNING")
+    morning_vis = get_bus_visitor_count(bus_id, travel_date, "MORNING")
+    morning_total = morning_reg + morning_vis
+
+    return_reg = get_bus_boarded_count(bus_id, travel_date, "RETURN")
+    return_vis = get_bus_visitor_count(bus_id, travel_date, "RETURN")
+    return_total = return_reg + return_vis
+
+    return {
+        "morning_boarded": morning_total,
+        "return_boarded": return_total,
+        "total_boarded": morning_total + return_total,
+        "morning_registered": morning_reg,
+        "morning_visitors": morning_vis,
+        "return_registered": return_reg,
+        "return_visitors": return_vis
     }
 
 
@@ -2793,7 +2834,7 @@ def newjoiny_legacy_redirect():
 @app.route("/logout")
 def logout():
     user_type = session.get("user_type")
-    user_id = session.get("user_id")
+    user_id = session.get("user_id") or session.get("driver_id")
     if user_type == "driver" and user_id:
         try:
             con = get_connection()
@@ -3016,7 +3057,7 @@ def check_session_integrity():
     if the account was deactivated or graduated by Administrator or batch lifecycle.
     """
     user_type = session.get("user_type")
-    user_id = session.get("user_id")
+    user_id = session.get("user_id") or session.get("driver_id")
 
     if user_type in ("student", "faculty"):
         if request.endpoint in ("static", "login_page", "auth_login", "student_login", "faculty_login", "logout"):
@@ -3351,10 +3392,11 @@ def incharge_all_bus_status():
     for b in buses:
         bus_id = b["id"]
 
-        # Boarding counts (centralized, valid registered passengers only) for selected date
-        boarded_today = get_bus_boarded_count(bus_id, filter_date)
-        morning_boarded = get_bus_boarded_count(bus_id, filter_date, "MORNING")
-        return_boarded = get_bus_boarded_count(bus_id, filter_date, "RETURN")
+        # Boarding counts (authoritative, including registered passengers and visitors) for selected date
+        auth_counts = get_authoritative_boarding_counts(bus_id, filter_date)
+        boarded_today = auth_counts["total_boarded"]
+        morning_boarded = auth_counts["morning_boarded"]
+        return_boarded = auth_counts["return_boarded"]
 
         cap = b["capacity"]
         is_full = boarded_today >= cap
@@ -3487,9 +3529,10 @@ def incharge_dashboard_summary():
     full_buses = sum(1 for b in all_buses_for_full if get_bus_active_member_count(b["id"], conn) >= b["capacity"])
 
     active_drivers = conn.execute("SELECT COUNT(*) as c FROM drivers WHERE is_active = 1 AND assigned_bus_id IS NOT NULL").fetchone()["c"]
-    total_boarded_today = get_bus_boarded_count(None, filter_date)
-    morning_boarded_today = get_bus_boarded_count(None, filter_date, "MORNING")
-    return_boarded_today = get_bus_boarded_count(None, filter_date, "RETURN")
+    fleet_auth_counts = get_authoritative_boarding_counts(None, filter_date)
+    total_boarded_today = fleet_auth_counts["total_boarded"]
+    morning_boarded_today = fleet_auth_counts["morning_boarded"]
+    return_boarded_today = fleet_auth_counts["return_boarded"]
 
     sos_query = "SELECT COUNT(*) as c FROM emergency_alerts WHERE status = 'PENDING'"
     sos_params = []
@@ -3651,9 +3694,9 @@ def driver_scan_qr():
     if session.get("user_type") != "driver":
         return jsonify({"success": False, "message": "Driver authentication required."}), 401
 
-    driver_id = session.get("user_id")
+    driver_id = session.get("user_id") or session.get("driver_id")
     data = request.get_json(silent=True) or request.form
-    qr_token = (data.get("qr_token") or "").strip()
+    qr_token = (data.get("qr_token") or data.get("qr_code") or "").strip()
 
     if not qr_token:
         return jsonify({"success": False, "message": "QR token is required."}), 400
@@ -3697,36 +3740,36 @@ def driver_scan_qr():
 
     today_str = get_today_date_str()
     now_time = get_now_time_str()
+    service_type = (data.get("service_type") or get_current_service_type()).strip().upper()
+    if service_type not in ["MORNING", "RETURN"]:
+        service_type = "RETURN" if service_type == "EVENING" else "MORNING"
 
-    # Duplicate scan prevention
+    # Duplicate scan prevention for this specific trip/service
     existing_scan = conn.execute("""
         SELECT id, boarding_time FROM qr_attendance
-        WHERE user_id = ? AND travel_date = ?
-    """, (passenger["id"], today_str)).fetchone()
+        WHERE user_id = ? AND travel_date = ? AND UPPER(service_type) = ?
+    """, (passenger["id"], today_str, service_type)).fetchone()
 
     if existing_scan:
         conn.close()
         return jsonify({
             "success": False,
-            "message": f"Duplicate scan: {passenger['name']} ({passenger['register_number']}) has already boarded today at {existing_scan['boarding_time']}."
+            "message": f"Duplicate scan: {passenger['name']} ({passenger['register_number']}) has already boarded for {service_type.capitalize()} service today at {existing_scan['boarding_time']}."
         }), 409
 
     # Record attendance safely
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT INTO qr_attendance (user_id, bus_id, boarding_point_id, boarding_time, travel_date, scanned_by_driver_id, status)
-        VALUES (?, ?, ?, ?, ?, ?, 'BOARDED')
-    """, (passenger["id"], driver_bus_id, passenger["boarding_point_id"], now_time, today_str, driver_id))
+        INSERT INTO qr_attendance (user_id, bus_id, boarding_point_id, boarding_time, travel_date, scanned_by_driver_id, status, service_type)
+        VALUES (?, ?, ?, ?, ?, ?, 'BOARDED', ?)
+    """, (passenger["id"], driver_bus_id, passenger["boarding_point_id"], now_time, today_str, driver_id, service_type))
     conn.commit()
 
-    # Recalculate occupancy
-    boarded_count = conn.execute("""
-        SELECT COUNT(*) as c FROM qr_attendance
-        WHERE bus_id = ? AND travel_date = ?
-    """, (driver_bus_id, today_str)).fetchone()["c"]
-
+    # Recalculate occupancy using authoritative counts
+    auth_counts = get_authoritative_boarding_counts(driver_bus_id, today_str)
     capacity = bus["capacity"]
-    is_full = boarded_count >= capacity
+    active_occupancy = auth_counts["morning_boarded"] if service_type == "MORNING" else auth_counts["return_boarded"]
+    is_full = active_occupancy >= capacity
 
     conn.close()
 
@@ -3735,9 +3778,9 @@ def driver_scan_qr():
         broadcast_operational_notification(
             alert_type="BUS_FULL",
             title=f"🚨 Bus Full Alert: Bus {bus['bus_number']}",
-            message=f"Bus {bus['bus_number']} ({bus['route_name']}) has reached maximum seating capacity ({boarded_count}/{capacity} boarded).",
+            message=f"Bus {bus['bus_number']} ({bus['route_name']}) has reached maximum seating capacity ({active_occupancy}/{capacity} boarded for {service_type.capitalize()} service).",
             bus_id=driver_bus_id,
-            metadata={"bus_number": bus["bus_number"], "capacity": capacity, "boarded": boarded_count}
+            metadata={"bus_number": bus["bus_number"], "capacity": capacity, "boarded": active_occupancy, "service_type": service_type}
         )
 
     return jsonify({
@@ -3753,7 +3796,11 @@ def driver_scan_qr():
         "bus_occupancy": {
             "bus_number": bus["bus_number"],
             "capacity": capacity,
-            "total_boarded_today": boarded_count,
+            "total_boarded_today": auth_counts["total_boarded"],
+            "morning_boarded": auth_counts["morning_boarded"],
+            "return_boarded": auth_counts["return_boarded"],
+            "active_occupancy": active_occupancy,
+            "service_type": service_type,
             "is_full": is_full
         }
     })
@@ -3786,9 +3833,10 @@ def admin_get_bus_qr_codes():
             conn.execute("UPDATE buses SET qr_code = ? WHERE id = ?", (qr, b["id"]))
             conn.commit()
 
-        boarded_today = get_bus_boarded_count(b["id"], today_str)
-        morning_boarded = get_bus_boarded_count(b["id"], today_str, "MORNING")
-        return_boarded = get_bus_boarded_count(b["id"], today_str, "RETURN")
+        auth_counts = get_authoritative_boarding_counts(b["id"], today_str)
+        boarded_today = auth_counts["total_boarded"]
+        morning_boarded = auth_counts["morning_boarded"]
+        return_boarded = auth_counts["return_boarded"]
 
         result.append({
             "id": b["id"],
@@ -3850,7 +3898,7 @@ def passenger_scan_bus_qr():
     9. Broadcasts single BUS_FULL alert when capacity reached.
     """
     user_type = session.get("user_type")
-    user_id = session.get("user_id")
+    user_id = session.get("user_id") or session.get("driver_id")
 
     if not user_id or user_type not in ["student", "faculty"]:
         return jsonify({
@@ -3937,7 +3985,8 @@ def passenger_scan_bus_qr():
             conn.commit()
 
             # Recalculate occupancy
-            new_service_boarded = get_bus_boarded_count(bus["id"], today_str, service_type)
+            auth_counts = get_authoritative_boarding_counts(bus["id"], today_str)
+            new_service_boarded = auth_counts["morning_boarded"] if service_type == "MORNING" else auth_counts["return_boarded"]
             conn.close()
 
             return jsonify({
@@ -3947,7 +3996,10 @@ def passenger_scan_bus_qr():
                 "message": f"Boarding attendance on Bus {bus['bus_number']} ({service_type.capitalize()} Service) has been successfully cancelled. You can now board and scan a different bus if needed.",
                 "bus_number": bus["bus_number"],
                 "service_type": service_type,
-                "current_boarded": new_service_boarded
+                "current_boarded": new_service_boarded,
+                "morning_boarded": auth_counts["morning_boarded"],
+                "return_boarded": auth_counts["return_boarded"],
+                "total_boarded_today": auth_counts["total_boarded"]
             })
 
         # Case B: Scanned a DIFFERENT bus while current attendance is active -> Reject with 409
@@ -3962,7 +4014,8 @@ def passenger_scan_bus_qr():
 
     # 5. Enforce bus capacity limit
     capacity = bus["capacity"]
-    current_boarded = get_bus_boarded_count(bus["id"], today_str, service_type)
+    auth_counts_before = get_authoritative_boarding_counts(bus["id"], today_str)
+    current_boarded = auth_counts_before["morning_boarded"] if service_type == "MORNING" else auth_counts_before["return_boarded"]
     if current_boarded >= capacity:
         conn.close()
         return jsonify({
@@ -3990,8 +4043,9 @@ def passenger_scan_bus_qr():
         return jsonify({"success": False, "message": f"Failed to record attendance: {str(e)}"}), 500
 
     # Recalculate occupancy
-    new_service_boarded = get_bus_boarded_count(bus["id"], today_str, service_type)
-    total_boarded_today = get_bus_boarded_count(bus["id"], today_str)
+    auth_counts = get_authoritative_boarding_counts(bus["id"], today_str)
+    new_service_boarded = auth_counts["morning_boarded"] if service_type == "MORNING" else auth_counts["return_boarded"]
+    total_boarded_today = auth_counts["total_boarded"]
     is_full = new_service_boarded >= capacity
     conn.close()
 
@@ -4026,6 +4080,8 @@ def passenger_scan_bus_qr():
             "passenger_name": user["name"],
             "register_number": user["register_number"],
             "total_boarded_today": total_boarded_today,
+            "morning_boarded": auth_counts["morning_boarded"],
+            "return_boarded": auth_counts["return_boarded"],
             "service_boarded": new_service_boarded,
             "capacity": capacity,
             "is_full": is_full
@@ -4037,7 +4093,7 @@ def passenger_scan_bus_qr():
 def passenger_today_attendance():
     """Returns the authenticated passenger's today attendance records."""
     user_type = session.get("user_type")
-    user_id = session.get("user_id")
+    user_id = session.get("user_id") or session.get("driver_id")
 
     if not user_id or user_type not in ["student", "faculty"]:
         return jsonify({"success": False, "message": "Authentication required."}), 401
@@ -4071,7 +4127,7 @@ def get_attendance_reports():
     - Driver: view attendance for their assigned bus only (today).
     """
     user_type = session.get("user_type")
-    user_id = session.get("user_id")
+    user_id = session.get("user_id") or session.get("driver_id")
 
     if user_type not in ["admin", "driver", "transport_incharge"]:
         return jsonify({"success": False, "message": "Attendance access restricted to authorized personnel."}), 403
@@ -4199,9 +4255,10 @@ def get_attendance_reports():
     all_attendance = rows + vis_rows
 
     target_bus_id = permitted_bus_ids[0] if (permitted_bus_ids and len(permitted_bus_ids) > 0) else (int(bus_filter) if bus_filter and str(bus_filter).strip() else None)
-    total_registered_today = get_bus_boarded_count(target_bus_id, today_str)
-    total_morning_today = get_bus_boarded_count(target_bus_id, today_str, "MORNING")
-    total_evening_today = get_bus_boarded_count(target_bus_id, today_str, "RETURN")
+    auth_counts = get_authoritative_boarding_counts(target_bus_id, today_str)
+    total_morning_today = auth_counts["morning_boarded"]
+    total_evening_today = auth_counts["return_boarded"]
+    total_boarded_today = auth_counts["total_boarded"]
 
     # Accurate breakdowns
     student_count = sum(1 for r in rows if r.get("role") == "student")
@@ -4217,9 +4274,15 @@ def get_attendance_reports():
         "success": True,
         "date": raw_date,
         "total_records": len(all_attendance),
-        "total_boarded_today": total_registered_today + total_vis_count,
+        "total_boarded_today": total_boarded_today,
         "total_morning_today": total_morning_today,
         "total_evening_today": total_evening_today,
+        "morning_boarded": total_morning_today,
+        "return_boarded": total_evening_today,
+        "morning_registered": auth_counts["morning_registered"],
+        "morning_visitors": auth_counts["morning_visitors"],
+        "return_registered": auth_counts["return_registered"],
+        "return_visitors": auth_counts["return_visitors"],
         "capacity": bus_capacity,
         "attendance": all_attendance,
         "counts": {
@@ -4276,8 +4339,9 @@ def buses_seat_availability():
         seats_available = stats["available_seats"] if stats else max(0, cap - active_members)
         is_full = stats["is_full"] if stats else (seats_available <= 0)
         status = "BUS FULL" if is_full else "SEATS AVAILABLE"
-        morning_boarded = get_bus_boarded_count(b["id"], today_str, "MORNING") + get_bus_visitor_count(b["id"], today_str, "MORNING")
-        return_boarded = get_bus_boarded_count(b["id"], today_str, "RETURN") + get_bus_visitor_count(b["id"], today_str, "RETURN")
+        auth_counts = get_authoritative_boarding_counts(b["id"], today_str)
+        morning_boarded = auth_counts["morning_boarded"]
+        return_boarded = auth_counts["return_boarded"]
         result.append({
             "id": b["id"],
             "bus_id": b["id"],
@@ -8832,7 +8896,7 @@ def visitor_scan_bus_qr():
     now_time = get_now_time_str()
     service_type = (data.get("service_type") or get_current_service_type()).strip().upper()
     if service_type not in ["MORNING", "RETURN"]:
-        service_type = "MORNING"
+        service_type = "RETURN" if service_type == "EVENING" else "MORNING"
 
     # Enforce Seat Availability
     stats = get_bus_seat_capacity_and_occupancy(bus["id"], today_str, service_type)
@@ -8868,6 +8932,7 @@ def visitor_scan_bus_qr():
     conn.close()
 
     updated_stats = get_bus_seat_capacity_and_occupancy(bus["id"], today_str, service_type)
+    auth_counts = get_authoritative_boarding_counts(bus["id"], today_str)
 
     return jsonify({
         "success": True,
@@ -8881,7 +8946,10 @@ def visitor_scan_bus_qr():
             "service_type": service_type,
             "boarding_time": now_time,
             "travel_date": today_str,
-            "available_seats_remaining": updated_stats["available_seats"] if updated_stats else 0
+            "available_seats_remaining": updated_stats["available_seats"] if updated_stats else 0,
+            "morning_boarded": auth_counts["morning_boarded"],
+            "return_boarded": auth_counts["return_boarded"],
+            "total_boarded_today": auth_counts["total_boarded"]
         }
     })
 

@@ -487,7 +487,7 @@
                     </span>
                     <span class="role-tag" id="driverBoardedCountBadge"
                         style="background:#dcfce7; color:#15803d; font-size:14px; font-weight:800; padding:8px 16px; border:1px solid #86efac;">
-                        TOTAL BOARDED TODAY: <span id="boardedCountNum">0</span> / <span id="busCapacityNum">50</span>
+                        TOTAL BOARDED TODAY: <span id="boardedCountNum">0</span> (Cap: <span id="busCapacityNum">50</span>/trip)
                     </span>
                 </div>
             </div>
@@ -1067,8 +1067,8 @@
                 const data = await res.json();
                 if (data.success) {
                     const count = data.total_boarded_today || 0;
-                    const morningCount = data.total_morning_today || 0;
-                    const eveningCount = data.total_evening_today || 0;
+                    const morningCount = (data.morning_boarded !== undefined ? data.morning_boarded : (data.total_morning_today || 0));
+                    const eveningCount = (data.return_boarded !== undefined ? data.return_boarded : (data.total_evening_today || 0));
                     const cap = data.capacity || 50;
 
                     if (countBadge) countBadge.textContent = count;
@@ -1076,7 +1076,11 @@
                     if (eveningBadge) eveningBadge.textContent = eveningCount;
                     if (capBadge) capBadge.textContent = cap;
 
-                    if (count >= cap) {
+                    // Evaluate bus full alert based on the active session occupancy (Morning vs Return), not cumulative sum
+                    const currentHour = new Date().getHours();
+                    const activeOccupancy = (currentHour < 13) ? morningCount : eveningCount;
+
+                    if (activeOccupancy >= cap) {
                         if (fullBanner) fullBanner.style.display = "block";
                     } else {
                         if (fullBanner) fullBanner.style.display = "none";
