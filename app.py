@@ -5024,6 +5024,61 @@ def verify_institutional_mailbox(email: str) -> tuple:
     if not is_valid_institutional_email(email_clean):
         return "INVALID", "Email ID not found. Please enter a valid email ID."
 
+    # External Kickbox email verification when enabled via environment variables.
+    # The integration must remain disabled unless KICKBOX_VERIFICATION_ENABLED is 'true'
+    # and a non-empty KICKBOX_API_KEY exists.
+    kb_enabled = os.environ.get("KICKBOX_VERIFICATION_ENABLED", "").strip().lower() == "true"
+    kb_api_key = os.environ.get("KICKBOX_API_KEY", "").strip()
+
+    if kb_enabled and kb_api_key:
+        try:
+            # Query Kickbox API over HTTPS port 443 with provider-side timeout of 2000 ms.
+            # API key is authenticated via Authorization: Bearer header (never in query parameters).
+            query_url = f"https://api.kickbox.com/v2/verify?email={urllib.parse.quote(email_clean)}&timeout=2000"
+            req = urllib.request.Request(
+                query_url,
+                headers={
+                    "Authorization": f"Bearer {kb_api_key}",
+                    "User-Agent": "RIT-Transport/2.0"
+                },
+                method="GET"
+            )
+            # Python client network socket timeout: 3 seconds
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+
+                # Reject registration ONLY when all conditions hold:
+                # - HTTP response is successful
+                # - JSON parsing succeeds
+                # - success is exactly True
+                # - result is exactly 'undeliverable'
+                # - reason is exactly 'rejected_email'
+                # - accept_all is not True
+                if (
+                    data.get("success") is True
+                    and data.get("result") == "undeliverable"
+                    and data.get("reason") == "rejected_email"
+                    and not data.get("accept_all")
+                ):
+                    app.logger.info("Kickbox verified nonexistent mailbox (rejected_email): rejecting registration")
+                    return "INVALID", "Mail not found. Please enter a valid mail ID."
+
+                if data.get("success") is True and data.get("result") == "deliverable":
+                    return "VALID", "Mailbox exists and verified."
+
+                # For every other outcome (risky, unknown, accept_all, invalid_email, invalid_domain,
+                # unexpected fields), fail open and preserve existing OTP workflow
+                app.logger.info("Kickbox verification non-definitive: failing open")
+                return "INDETERMINATE", "Email address verification is pending. Verification code has been dispatched to your institutional email. Please check your inbox."
+        except urllib.error.HTTPError as he:
+            # Sanitized logging: log only HTTP status code without URL or tokens
+            app.logger.warning(f"Kickbox API HTTP error: code={he.code}")
+            return "INDETERMINATE", "Email address verification is pending. Verification code has been dispatched to your institutional email. Please check your inbox."
+        except Exception:
+            # Network timeout, DNS failure, or JSON error: sanitized logging without sensitive data
+            app.logger.warning("Kickbox API request failed or timed out: failing open")
+            return "INDETERMINATE", "Email address verification is pending. Verification code has been dispatched to your institutional email. Please check your inbox."
+
     # On cloud platforms like Render Free, outbound port 25 is blocked by firewall.
     # Bypass MX probe to avoid 8-second timeout delay.
     if os.environ.get("RENDER"):
@@ -5185,7 +5240,7 @@ def auth_register_send_otp():
         conn.close()
         return jsonify({
             "success": False,
-            "message": "Email ID not found. Please enter a valid email ID."
+            "message": v_msg or "Mail not found. Please enter a valid mail ID."
         }), 400
 
     # Generate cryptographically secure 6-digit OTP
