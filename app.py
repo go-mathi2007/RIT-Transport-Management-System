@@ -662,6 +662,233 @@ def _start_lifecycle_daemon():
 
 _start_lifecycle_daemon()
 
+# ============================================================
+# CHROME WEB PUSH & VAPID INFRASTRUCTURE
+# ============================================================
+VAPID_KEYS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vapid_keys.json")
+
+def get_or_create_vapid_keys():
+    """
+    Retrieves or generates a persistent, standards-compliant EC P-256 VAPID keypair.
+    1. Checks environment variables VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY.
+    2. Checks persistent vapid_keys.json on disk.
+    3. If neither exists, generates a fresh EC P-256 keypair and saves it.
+    Returns (public_key_b64, private_key_b64).
+    """
+    env_pub = os.getenv("VAPID_PUBLIC_KEY")
+    env_priv = os.getenv("VAPID_PRIVATE_KEY")
+    if env_pub and env_priv:
+        return env_pub.strip(), env_priv.strip()
+
+    if os.path.exists(VAPID_KEYS_FILE):
+        try:
+            with open(VAPID_KEYS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if data.get("public_key") and data.get("private_key"):
+                    return data["public_key"], data["private_key"]
+        except Exception as e:
+            app.logger.warning(f"Error loading vapid_keys.json: {e}")
+
+    try:
+        from py_vapid import Vapid, b64urlencode
+        from cryptography.hazmat.primitives import serialization
+
+        vapid = Vapid()
+        vapid.generate_keys()
+
+        raw_pub = vapid.public_key.public_bytes(
+            encoding=serialization.Encoding.X962,
+            format=serialization.PublicFormat.UncompressedPoint
+        )
+        pub_b64 = b64urlencode(raw_pub)
+
+        raw_priv = vapid.private_key.private_numbers().private_value.to_bytes(32, "big")
+        priv_b64 = b64urlencode(raw_priv)
+
+        keys_data = {
+            "public_key": pub_b64,
+            "private_key": priv_b64
+        }
+        with open(VAPID_KEYS_FILE, "w", encoding="utf-8") as f:
+            json.dump(keys_data, f, indent=2)
+
+        return pub_b64, priv_b64
+    except Exception as e:
+        app.logger.error(f"Failed to generate VAPID keys: {e}")
+        return "", ""
+
+
+def extract_push_subscription_info(sub_raw):
+    """
+    Extracts normalized subscription dict with endpoint and keys from raw dict or JSON string.
+    Supports direct format, wrapped format, or custom payload.
+    """
+    if isinstance(sub_raw, str):
+        try:
+            data = json.loads(sub_raw)
+        except Exception:
+            return None
+    elif isinstance(sub_raw, dict):
+        data = sub_raw
+    else:
+        return None
+
+    sub = data.get("subscription") if isinstance(data.get("subscription"), dict) else data
+    endpoint = sub.get("endpoint") or data.get("endpoint")
+    if not endpoint:
+        return None
+    keys = sub.get("keys") or data.get("keys") or {}
+    p256dh = keys.get("p256dh") or ""
+    auth = keys.get("auth") or ""
+    return {
+        "endpoint": endpoint,
+        "keys": {
+            "p256dh": p256dh,
+            "auth": auth
+        }
+    }
+
+
+def dispatch_web_push_notification(recipient_user_ids, alert_type, title, message, bus_id=None, metadata=None):
+    """
+    Dispatches real Chrome Web Push notifications (RFC 8030 / RFC 8291 / RFC 8292)
+    to registered devices of intended recipients (Students, Faculty, Transport Incharges, Admin).
+    Runs asynchronously in a background daemon thread so caller response is never blocked.
+    Recipients receive notifications even if:
+      - They are logged out of BusMate.
+      - The BusMate browser tab is closed.
+    Handles expired subscriptions (HTTP 404/410) by deactivating them.
+    """
+    def _worker():
+        try:
+            pub_key, priv_key = get_or_create_vapid_keys()
+            if not pub_key or not priv_key:
+                app.logger.warning("VAPID keys not configured; skipping web push dispatch.")
+                return
+
+            claim_email = os.getenv("VAPID_CLAIM_EMAIL") or os.getenv("MAIL_DEFAULT_SENDER") or os.getenv("GMAIL_USER") or "admin@ritchennai.edu.in"
+            claims = {"sub": f"mailto:{claim_email}"}
+
+            meta = dict(metadata or {})
+            target_url = meta.get("url")
+            if not target_url:
+                if alert_type == "ADMIN_NOTICE":
+                    target_url = "/faculty#notices" if meta.get("target_audience") == "FACULTY" else "/student#notices"
+                elif alert_type in ["BUS_DELAY", "ETA_DELAY", "SCHEDULE_CHANGE", "BUS_FULL", "EMERGENCY_SOS"]:
+                    b_num = meta.get("bus_number")
+                    target_url = f"/live-map?bus={b_num}" if b_num else "/live-map"
+                else:
+                    target_url = "/"
+
+            push_tag = f"rit-{alert_type.lower()}-{bus_id or 'gen'}-{int(time.time() // 60)}"
+            now_ts = int(time.time() * 1000)
+            now_str = get_kolkata_str()
+
+            payload_dict = {
+                "id": f"push-{int(time.time()*1000)}",
+                "title": title,
+                "message": message,
+                "body": message,
+                "url": target_url,
+                "alert_type": alert_type,
+                "bus_id": bus_id,
+                "metadata": meta,
+                "priority": "HIGH" if alert_type in ("EMERGENCY_SOS", "BUS_DELAY") else "NORMAL",
+                "tag": push_tag,
+                "icon": "/static/rit-logo.png",
+                "badge": "/static/rit-logo.png",
+                "timestamp": now_ts
+            }
+            payload_json = json.dumps(payload_dict)
+
+            uids = [u for u in (recipient_user_ids or []) if u is not None]
+            if not uids:
+                return
+
+            placeholders = ",".join("?" for _ in uids)
+            conn = get_connection()
+            try:
+                subs = conn.execute(f"""
+                    SELECT id, user_id, role, endpoint, p256dh, auth, subscription_json
+                    FROM web_push_subscriptions
+                    WHERE is_active = 1 AND user_id IN ({placeholders})
+                """, uids).fetchall()
+            finally:
+                conn.close()
+
+            if not subs:
+                return
+
+            try:
+                import pywebpush
+            except ImportError:
+                app.logger.warning("pywebpush not installed; cannot deliver web push.")
+                return
+
+            seen_endpoints = set()
+            expired_ids = []
+            delivered_ids = []
+
+            for s in subs:
+                sub_id = s["id"]
+                sub_json = s["subscription_json"]
+                info = extract_push_subscription_info(sub_json)
+                if not info or not info.get("endpoint"):
+                    continue
+
+                endpoint = info["endpoint"]
+                if endpoint in seen_endpoints:
+                    continue
+                seen_endpoints.add(endpoint)
+
+                try:
+                    pywebpush.webpush(
+                        subscription_info=info,
+                        data=payload_json,
+                        vapid_private_key=priv_key,
+                        vapid_claims=claims,
+                        timeout=8
+                    )
+                    delivered_ids.append(sub_id)
+                except pywebpush.WebPushException as ex:
+                    # 404 or 410 indicates subscription was revoked or expired on device
+                    if ex.response is not None and ex.response.status_code in (404, 410):
+                        expired_ids.append(sub_id)
+                    else:
+                        app.logger.warning(f"WebPush delivery warning for subscription {sub_id}: {ex}")
+                except Exception as ex:
+                    app.logger.warning(f"WebPush delivery error for subscription {sub_id}: {ex}")
+
+            if expired_ids or delivered_ids:
+                update_conn = get_connection()
+                try:
+                    if expired_ids:
+                        exp_ph = ",".join("?" for _ in expired_ids)
+                        update_conn.execute(f"""
+                            UPDATE web_push_subscriptions
+                            SET is_active = 0, last_status = 'EXPIRED', updated_at = ?
+                            WHERE id IN ({exp_ph})
+                        """, [now_str] + expired_ids)
+                    if delivered_ids:
+                        deliv_ph = ",".join("?" for _ in delivered_ids)
+                        update_conn.execute(f"""
+                            UPDATE web_push_subscriptions
+                            SET last_delivery_at = ?, last_status = 'DELIVERED', updated_at = ?
+                            WHERE id IN ({deliv_ph})
+                        """, [now_str, now_str] + delivered_ids)
+                    update_conn.commit()
+                except Exception as db_err:
+                    app.logger.warning(f"Error updating subscription statuses: {db_err}")
+                finally:
+                    update_conn.close()
+
+        except Exception as err:
+            app.logger.error(f"Error in web push dispatch worker: {err}")
+
+    t = threading.Thread(target=_worker, daemon=True, name="WebPushDispatchThread")
+    t.start()
+
+
 def _apply_turso_safe_additive_migrations():
     """
     Safe, additive-only migrations for Turso production database.
@@ -715,6 +942,50 @@ def _apply_turso_safe_additive_migrations():
             conn.execute("ALTER TABLE password_reset_otps ADD COLUMN reset_token_hash TEXT")
         if "status" not in pwr_cols:
             conn.execute("ALTER TABLE password_reset_otps ADD COLUMN status TEXT DEFAULT 'PENDING'")
+
+        # Safe additive migrations for web_push_subscriptions
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS web_push_subscriptions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                role TEXT,
+                subscription_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        wps_cols = [r[1] for r in conn.execute("PRAGMA table_info(web_push_subscriptions)").fetchall()]
+        if "endpoint" not in wps_cols:
+            conn.execute("ALTER TABLE web_push_subscriptions ADD COLUMN endpoint TEXT")
+        if "p256dh" not in wps_cols:
+            conn.execute("ALTER TABLE web_push_subscriptions ADD COLUMN p256dh TEXT")
+        if "auth" not in wps_cols:
+            conn.execute("ALTER TABLE web_push_subscriptions ADD COLUMN auth TEXT")
+        if "device_info" not in wps_cols:
+            conn.execute("ALTER TABLE web_push_subscriptions ADD COLUMN device_info TEXT")
+        if "is_active" not in wps_cols:
+            conn.execute("ALTER TABLE web_push_subscriptions ADD COLUMN is_active INTEGER DEFAULT 1")
+        if "updated_at" not in wps_cols:
+            conn.execute("ALTER TABLE web_push_subscriptions ADD COLUMN updated_at TEXT")
+        if "last_delivery_at" not in wps_cols:
+            conn.execute("ALTER TABLE web_push_subscriptions ADD COLUMN last_delivery_at TEXT")
+        if "last_status" not in wps_cols:
+            conn.execute("ALTER TABLE web_push_subscriptions ADD COLUMN last_status TEXT")
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_push_user_active ON web_push_subscriptions(user_id, is_active)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_push_endpoint ON web_push_subscriptions(endpoint)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_push_role_active ON web_push_subscriptions(role, is_active)")
+
+        # Backfill existing rows if endpoint is NULL
+        existing_wps = conn.execute("SELECT id, subscription_json FROM web_push_subscriptions WHERE endpoint IS NULL").fetchall()
+        for er in existing_wps:
+            info = extract_push_subscription_info(er["subscription_json"])
+            if info and info.get("endpoint"):
+                conn.execute("""
+                    UPDATE web_push_subscriptions
+                    SET endpoint = ?, p256dh = ?, auth = ?, is_active = 1
+                    WHERE id = ?
+                """, (info["endpoint"], info["keys"]["p256dh"], info["keys"]["auth"], er["id"]))
+        conn.commit()
     except Exception as e:
         print(f"Turso additive migration notice: {e}")
     finally:
@@ -1283,6 +1554,35 @@ def setup_database():
         )
     """)
 
+    wps_cols = [r[1] for r in cursor.execute("PRAGMA table_info(web_push_subscriptions)").fetchall()]
+    if "endpoint" not in wps_cols:
+        cursor.execute("ALTER TABLE web_push_subscriptions ADD COLUMN endpoint TEXT")
+    if "p256dh" not in wps_cols:
+        cursor.execute("ALTER TABLE web_push_subscriptions ADD COLUMN p256dh TEXT")
+    if "auth" not in wps_cols:
+        cursor.execute("ALTER TABLE web_push_subscriptions ADD COLUMN auth TEXT")
+    if "device_info" not in wps_cols:
+        cursor.execute("ALTER TABLE web_push_subscriptions ADD COLUMN device_info TEXT")
+    if "is_active" not in wps_cols:
+        cursor.execute("ALTER TABLE web_push_subscriptions ADD COLUMN is_active INTEGER DEFAULT 1")
+    if "updated_at" not in wps_cols:
+        cursor.execute("ALTER TABLE web_push_subscriptions ADD COLUMN updated_at TEXT")
+    if "last_delivery_at" not in wps_cols:
+        cursor.execute("ALTER TABLE web_push_subscriptions ADD COLUMN last_delivery_at TEXT")
+    if "last_status" not in wps_cols:
+        cursor.execute("ALTER TABLE web_push_subscriptions ADD COLUMN last_status TEXT")
+
+    # Backfill existing rows if endpoint is NULL
+    existing_wps = cursor.execute("SELECT id, subscription_json FROM web_push_subscriptions WHERE endpoint IS NULL").fetchall()
+    for er in existing_wps:
+        info = extract_push_subscription_info(er["subscription_json"])
+        if info and info.get("endpoint"):
+            cursor.execute("""
+                UPDATE web_push_subscriptions
+                SET endpoint = ?, p256dh = ?, auth = ?, is_active = 1
+                WHERE id = ?
+            """, (info["endpoint"], info["keys"]["p256dh"], info["keys"]["auth"], er["id"]))
+
     # Phase 2 Indexes
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_incharge_buses ON transport_incharge_buses(incharge_id, is_active)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_qr_attendance_date ON qr_attendance(bus_id, travel_date)")
@@ -1290,6 +1590,9 @@ def setup_database():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_emergency_status ON emergency_alerts(status)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_notif_recipient ON app_notifications(recipient_user_id, is_read)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_notif_role ON app_notifications(recipient_role)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_user_active ON web_push_subscriptions(user_id, is_active)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_endpoint ON web_push_subscriptions(endpoint)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_role_active ON web_push_subscriptions(role, is_active)")
 
     connection.commit()
     connection.close()
@@ -2337,17 +2640,31 @@ def broadcast_operational_notification(alert_type, title, message, bus_id=None, 
 
         # Deduplicate and insert
         seen = set()
+        recipient_user_ids = []
         for uid, rrole, rbus_id in recipients:
             key = (uid, rrole, rbus_id)
             if key in seen:
                 continue
             seen.add(key)
+            if uid:
+                recipient_user_ids.append(uid)
             conn.execute("""
                 INSERT INTO app_notifications (recipient_user_id, recipient_role, bus_id, alert_type, title, message, metadata_json, is_read, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
             """, (uid, rrole, rbus_id, alert_type, title, message, meta_json, now_str))
 
         conn.commit()
+
+        # Trigger real-time Chrome Web Push notifications to all active subscriptions of recipient users
+        if recipient_user_ids:
+            dispatch_web_push_notification(
+                recipient_user_ids=recipient_user_ids,
+                alert_type=alert_type,
+                title=title,
+                message=message,
+                bus_id=bus_id,
+                metadata=meta
+            )
     except Exception as e:
         print(f"Error broadcasting operational notification: {e}")
     finally:
@@ -4242,23 +4559,127 @@ def serve_service_worker():
     return response
 
 
+@app.route("/api/push/vapid-public-key", methods=["GET"])
+def get_vapid_public_key():
+    """Returns the base64url-encoded VAPID public key for Chrome PushManager subscription."""
+    pub_key, _ = get_or_create_vapid_keys()
+    return jsonify({"success": True, "publicKey": pub_key})
+
+
+@app.route("/api/push/latest", methods=["GET"])
+def get_latest_push_for_endpoint():
+    """Allows background Service Worker to retrieve the latest notification for a device endpoint without an active session cookie."""
+    endpoint = (request.args.get("endpoint") or "").strip()
+    if not endpoint:
+        return jsonify({"success": False, "message": "Endpoint required."}), 400
+
+    conn = get_connection()
+    try:
+        sub = conn.execute("SELECT user_id, role FROM web_push_subscriptions WHERE endpoint = ? AND is_active = 1", (endpoint,)).fetchone()
+        if not sub:
+            return jsonify({"success": False, "message": "Subscription not found."}), 404
+
+        user_id = sub["user_id"]
+        role = sub["role"]
+
+        if user_id:
+            notif = conn.execute("""
+                SELECT an.id, an.bus_id, an.alert_type, an.title, an.message, an.metadata_json, an.created_at, b.bus_number
+                FROM app_notifications an
+                LEFT JOIN buses b ON an.bus_id = b.id
+                WHERE an.recipient_user_id = ?
+                ORDER BY an.id DESC LIMIT 1
+            """, (user_id,)).fetchone()
+        else:
+            notif = conn.execute("""
+                SELECT an.id, an.bus_id, an.alert_type, an.title, an.message, an.metadata_json, an.created_at, b.bus_number
+                FROM app_notifications an
+                LEFT JOIN buses b ON an.bus_id = b.id
+                WHERE an.recipient_role = ?
+                ORDER BY an.id DESC LIMIT 1
+            """, (role,)).fetchone()
+
+        if not notif:
+            return jsonify({"success": False, "message": "No notifications found."}), 404
+
+        d = dict(notif)
+        try:
+            d["metadata"] = json.loads(d["metadata_json"])
+        except Exception:
+            d["metadata"] = {}
+
+        return jsonify({
+            "success": True,
+            "notification": {
+                "id": d["id"],
+                "title": d["title"],
+                "message": d["message"],
+                "body": d["message"],
+                "url": d["metadata"].get("url") or "/",
+                "tag": f"rit-alert-{d['id']}",
+                "priority": "HIGH" if d["alert_type"] in ("EMERGENCY_SOS", "BUS_DELAY") else "NORMAL",
+                "alert_type": d["alert_type"],
+                "bus_id": d["bus_id"],
+                "metadata": d["metadata"]
+            }
+        })
+    finally:
+        conn.close()
+
+
 @app.route("/api/push/subscribe", methods=["POST"])
 def push_subscribe():
+    """
+    Registers or updates a Chrome Web Push subscription.
+    Associates device subscription with user_id, role, device_info, and cryptographic keys (p256dh, auth).
+    Supports multiple devices per user without overwriting other devices.
+    Subscription remains active persistently even after user logs out.
+    """
     user_id = session.get("user_id")
     role = session.get("user_type") or "guest"
-    data = request.get_json(silent=True) or request.form
+    data = request.get_json(silent=True) or request.form or {}
+
+    # Support client supplying user_id / role explicitly if session is temporarily absent
+    if not user_id and data.get("user_id"):
+        try:
+            user_id = int(data.get("user_id"))
+            role = data.get("role") or role
+        except Exception:
+            pass
+
+    info = extract_push_subscription_info(data)
+    if not info or not info.get("endpoint"):
+        return jsonify({"success": False, "message": "Invalid subscription payload."}), 400
+
+    endpoint = info["endpoint"]
+    p256dh = info["keys"].get("p256dh") or ""
+    auth = info["keys"].get("auth") or ""
+    device_info = data.get("userAgent") or request.headers.get("User-Agent") or ""
     sub_json = json.dumps(data)
     now_str = get_kolkata_str()
 
     conn = get_connection()
-    conn.execute("""
-        INSERT OR IGNORE INTO web_push_subscriptions (user_id, role, subscription_json, created_at)
-        VALUES (?, ?, ?, ?)
-    """, (user_id, role, sub_json, now_str))
-    conn.commit()
-    conn.close()
+    try:
+        existing = conn.execute("SELECT id, user_id, role FROM web_push_subscriptions WHERE endpoint = ?", (endpoint,)).fetchone()
+        if existing:
+            target_user_id = user_id if user_id is not None else existing["user_id"]
+            target_role = role if role != "guest" else existing["role"]
+            conn.execute("""
+                UPDATE web_push_subscriptions
+                SET user_id = ?, role = ?, p256dh = ?, auth = ?, subscription_json = ?,
+                    device_info = ?, is_active = 1, updated_at = ?
+                WHERE id = ?
+            """, (target_user_id, target_role, p256dh, auth, sub_json, device_info, now_str, existing["id"]))
+        else:
+            conn.execute("""
+                INSERT INTO web_push_subscriptions (user_id, role, endpoint, p256dh, auth, subscription_json, device_info, is_active, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """, (user_id, role, endpoint, p256dh, auth, sub_json, device_info, now_str, now_str))
+        conn.commit()
+    finally:
+        conn.close()
 
-    return jsonify({"success": True, "message": "Browser push subscription registered."})
+    return jsonify({"success": True, "message": "Browser push subscription registered successfully."})
 
 
 # ============================================================

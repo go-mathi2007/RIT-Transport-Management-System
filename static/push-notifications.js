@@ -1,12 +1,13 @@
 /**
  * RIT Transport Management System - Chrome Push Notifications Client
- * Manages Service Worker registration, permission requests, device subscription,
- * and reliable Chrome browser notifications for Admin Notices, Driver Alerts, and Incharge Alerts.
+ * Manages Service Worker registration, VAPID key exchange, PushManager device subscription,
+ * persistent server subscription sync, and native Chrome background push delivery.
  */
 
 (function () {
     let swRegistration = null;
     let pollInterval = null;
+    let cachedVapidKey = null;
     const SHOWN_NOTIFS_KEY = "rit_shown_notifications_v1";
 
     function getShownIds() {
@@ -23,11 +24,40 @@
             const list = getShownIds();
             if (!list.includes(id)) {
                 list.push(id);
-                // Keep only the last 200 IDs to conserve storage
                 if (list.length > 200) list.shift();
                 localStorage.setItem(SHOWN_NOTIFS_KEY, JSON.stringify(list));
             }
         } catch (e) {}
+    }
+
+    function urlB64ToUint8Array(base64String) {
+        const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+        const base64 = (base64String + padding)
+            .replace(/-/g, '+')
+            .replace(/_/g, '/');
+        const rawData = window.atob(base64);
+        const outputArray = new Uint8Array(rawData.length);
+        for (let i = 0; i < rawData.length; ++i) {
+            outputArray[i] = rawData.charCodeAt(i);
+        }
+        return outputArray;
+    }
+
+    async function getVapidPublicKey() {
+        if (cachedVapidKey) return cachedVapidKey;
+        try {
+            const res = await fetch("/api/push/vapid-public-key", { cache: "no-store" });
+            if (res.ok) {
+                const data = await res.json();
+                if (data.success && data.publicKey) {
+                    cachedVapidKey = data.publicKey;
+                    return cachedVapidKey;
+                }
+            }
+        } catch (e) {
+            console.warn("Could not retrieve VAPID public key:", e);
+        }
+        return null;
     }
 
     async function registerServiceWorker() {
@@ -40,10 +70,79 @@
             const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
             swRegistration = reg;
             console.log("RIT Transport Service Worker registered:", reg.scope);
+
+            // Listen for messages from the service worker (e.g. background push received)
+            navigator.serviceWorker.addEventListener("message", (event) => {
+                if (event.data && event.data.type === "RIT_PUSH_RECEIVED") {
+                    console.log("Background push received via Service Worker:", event.data.payload);
+                    if (event.data.payload && event.data.payload.id) {
+                        addShownId(event.data.payload.id);
+                    }
+                }
+            });
+
             return reg;
         } catch (err) {
             console.warn("Service Worker registration failed:", err);
             return null;
+        }
+    }
+
+    async function ensurePushSubscription() {
+        if (!swRegistration || !("pushManager" in swRegistration) || Notification.permission !== "granted") {
+            return null;
+        }
+
+        try {
+            let subscription = await swRegistration.pushManager.getSubscription();
+            if (!subscription) {
+                const vapidKey = await getVapidPublicKey();
+                if (vapidKey) {
+                    subscription = await swRegistration.pushManager.subscribe({
+                        userVisibleOnly: true,
+                        applicationServerKey: urlB64ToUint8Array(vapidKey)
+                    });
+                    console.log("New Chrome PushManager subscription created.");
+                }
+            }
+
+            if (subscription) {
+                await syncSubscriptionToServer(subscription);
+                return subscription;
+            }
+        } catch (err) {
+            console.warn("PushManager subscription attempt failed:", err);
+        }
+        return null;
+    }
+
+    async function syncSubscriptionToServer(subscription) {
+        try {
+            let subPayload = {
+                userAgent: navigator.userAgent,
+                permission: Notification.permission,
+                platform: navigator.platform,
+                timestamp: Date.now()
+            };
+
+            if (subscription) {
+                subPayload.subscription = subscription.toJSON ? subscription.toJSON() : subscription;
+                subPayload.endpoint = subscription.endpoint;
+                if (subscription.toJSON && subscription.toJSON().keys) {
+                    subPayload.keys = subscription.toJSON().keys;
+                }
+            }
+
+            const res = await fetch("/api/push/subscribe", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(subPayload)
+            });
+            if (res.ok) {
+                console.log("Push subscription successfully synced to BusMate server.");
+            }
+        } catch (e) {
+            console.warn("Error syncing push subscription to server:", e);
         }
     }
 
@@ -57,44 +156,16 @@
         updateNotificationUiState(perm);
 
         if (perm === "granted") {
-            await syncPushSubscriptionToServer();
+            const sub = await ensurePushSubscription();
             showLocalChromeNotification({
                 id: "welcome-" + Date.now(),
                 title: "🔔 RIT Transport Notifications Enabled",
-                message: "You will now receive Chrome notifications for transport notices, driver alerts, and bus updates.",
+                message: "You will now receive Chrome notifications for transport notices, driver alerts, and bus updates even when logged out.",
                 url: window.location.pathname
             });
             startNotificationPoller();
         }
         return perm;
-    }
-
-    async function syncPushSubscriptionToServer() {
-        try {
-            let subData = {
-                userAgent: navigator.userAgent,
-                permission: Notification.permission,
-                platform: navigator.platform,
-                timestamp: Date.now()
-            };
-
-            if (swRegistration && "pushManager" in swRegistration) {
-                try {
-                    const existingSub = await swRegistration.pushManager.getSubscription();
-                    if (existingSub) {
-                        subData.subscription = existingSub.toJSON();
-                    }
-                } catch (e) {}
-            }
-
-            await fetch("/api/push/subscribe", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(subData)
-            });
-        } catch (e) {
-            console.warn("Error syncing push subscription:", e);
-        }
     }
 
     function updateNotificationUiState(perm) {
@@ -104,7 +175,7 @@
                 btn.textContent = "🔔 Notifications Active ✓";
                 btn.style.background = "#16a34a";
                 btn.style.color = "#ffffff";
-                btn.title = "Chrome notifications are enabled.";
+                btn.title = "Chrome push notifications are enabled.";
             } else if (perm === "denied") {
                 btn.textContent = "🔕 Notifications Blocked";
                 btn.style.background = "#dc2626";
@@ -172,7 +243,6 @@
             } catch (e) {}
         }
 
-        // Fallback to standard Window Notification
         try {
             const n = new Notification(title, options);
             n.onclick = function (e) {
@@ -203,26 +273,22 @@
                     await showLocalChromeNotification(n);
                 }
             }
-        } catch (e) {
-            // Silently ignore network failures during background sync
-        }
+        } catch (e) {}
     }
 
     function startNotificationPoller() {
         if (pollInterval) clearInterval(pollInterval);
-        // Check immediately, then poll every 10 seconds
         checkAndDisplayNewNotifications();
         pollInterval = setInterval(checkAndDisplayNewNotifications, 10000);
     }
 
-    // Public API on window
+    // Public API
     window.RITNotifications = {
         requestPermission: requestNotificationPermission,
-        syncSubscription: syncPushSubscriptionToServer,
+        syncSubscription: ensurePushSubscription,
         checkNew: checkAndDisplayNewNotifications
     };
 
-    // Global override for existing toggleWebPushSubscription in portals
     window.toggleWebPushSubscription = requestNotificationPermission;
 
     document.addEventListener("DOMContentLoaded", async () => {
@@ -230,6 +296,8 @@
         if ("Notification" in window) {
             updateNotificationUiState(Notification.permission);
             if (Notification.permission === "granted") {
+                // Ensure device is subscribed with VAPID and linked to currently authenticated user
+                await ensurePushSubscription();
                 startNotificationPoller();
             }
         }
