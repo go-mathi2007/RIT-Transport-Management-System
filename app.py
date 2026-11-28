@@ -959,12 +959,20 @@ def _apply_turso_safe_additive_migrations():
                 email TEXT NOT NULL,
                 otp_hash TEXT NOT NULL,
                 attempts INTEGER NOT NULL DEFAULT 0,
-                is_used INTEGER NOT NULL DEFAULT 0,
+                is_verified INTEGER NOT NULL DEFAULT 0,
                 expires_at TEXT NOT NULL,
                 created_at TEXT NOT NULL
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_reg_otps_email ON registration_otps(email)")
+
+        # Safe additive migration: ensure registration_otps has is_verified column.
+        # Historical note: the Turso DDL originally used is_used (never queried);
+        # all application code always used is_verified. No is_used > 0 rows exist
+        # in production, so no backfill is needed.
+        reg_cols = [r[1] for r in conn.execute("PRAGMA table_info(registration_otps)").fetchall()]
+        if "is_verified" not in reg_cols:
+            conn.execute("ALTER TABLE registration_otps ADD COLUMN is_verified INTEGER NOT NULL DEFAULT 0")
 
         pwr_cols = [r[1] for r in conn.execute("PRAGMA table_info(password_reset_otps)").fetchall()]
         if "reset_token_hash" not in pwr_cols:
@@ -1292,6 +1300,13 @@ def setup_database():
         )
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_reg_otp_email ON registration_otps(email)")
+    # Safe additive migration: ensure registration_otps has is_verified column.
+    # Historical note: the Turso DDL used is_used (never queried by any code);
+    # all application queries always referenced is_verified. No is_used > 0 rows
+    # can exist in production, so no backfill is performed.
+    reg_otp_cols = {row[1] for row in cursor.execute("PRAGMA table_info(registration_otps)").fetchall()}
+    if "is_verified" not in reg_otp_cols:
+        cursor.execute("ALTER TABLE registration_otps ADD COLUMN is_verified INTEGER NOT NULL DEFAULT 0")
 
     # 13. BUS LOCATIONS
     cursor.execute("""
