@@ -63,6 +63,7 @@
         </div>
 
         <div class="portal-actions">
+            <button type="button" id="btnTogglePush" onclick="toggleWebPushSubscription()" style="background:#075fce; color:#fff; border:1px solid rgba(255,255,255,0.35); font-size:11px; font-weight:700; padding:6px 12px; border-radius:20px; cursor:pointer; margin-right:8px;" title="Enable Chrome push notifications for Bus FULL alerts">🔔 Enable Notifications</button>
             <span class="guest-badge">👋 Visitor Mode</span>
         </div>
     </div>
@@ -669,6 +670,11 @@ async function submitVisitorBoarding() {
                 </div>
             `;
             showVisitorScanStatus(successHtml, "success");
+            try {
+                if (att.bus_number && window.RITNotifications && Notification.permission === "granted") {
+                    window.RITNotifications.syncSubscription({ bus_number: att.bus_number });
+                }
+            } catch (e) {}
             loadVisitorFleetSeats();
         } else {
             showVisitorScanStatus(`❌ ${data.message || "Failed to confirm boarding."}`, "error");
@@ -706,7 +712,7 @@ async function loadVisitorFleetSeats() {
                                 Occupied: <strong>${b.total_occupancy}</strong> 
                                 <span style="color:#64748b;">(Reg: ${b.registered_occupancy}, Visitors: ${b.total_visitors})</span>
                             </div>
-                            <button type="button" class="btn-action" onclick="document.getElementById('visitorQrInput').value='${escapeHTML(b.bus_number)}'; document.getElementById('visitorNameInput').focus();" style="padding:4px 10px; font-size:11px; cursor:pointer;">
+                            <button type="button" class="btn-action" onclick="selectVisitorBusForAlerts(${b.bus_id}, '${escapeHTML(b.bus_number)}', '${escapeHTML(b.qr_code || b.bus_number)}')" style="padding:4px 10px; font-size:11px; cursor:pointer;">
                                 Select Bus
                             </button>
                         </div>
@@ -759,7 +765,20 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     });
 });
+function selectVisitorBusForAlerts(busId, busNumber, qrCode) {
+    const qrInput = document.getElementById('visitorQrInput');
+    if (qrInput) qrInput.value = qrCode || busNumber;
+    const nameInput = document.getElementById('visitorNameInput');
+    if (nameInput) nameInput.focus();
+    try {
+        if (busId) localStorage.setItem('rit_visitor_bus_id', String(busId));
+        if (window.RITNotifications && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            window.RITNotifications.syncSubscription({ bus_id: busId, bus_number: busNumber });
+        }
+    } catch (e) {}
+}
 </script>
 
+<script src="/static/push-notifications.js"></script>
 </body>
 </html>

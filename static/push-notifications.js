@@ -95,7 +95,7 @@
         }
     }
 
-    async function ensurePushSubscription() {
+    async function ensurePushSubscription(extraData = null) {
         if (Notification.permission !== "granted") {
             return null;
         }
@@ -151,7 +151,7 @@
             }
 
             if (subscription) {
-                await syncSubscriptionToServer(subscription);
+                await syncSubscriptionToServer(subscription, extraData);
                 return subscription;
             }
         } catch (err) {
@@ -160,7 +160,7 @@
         return null;
     }
 
-    async function syncSubscriptionToServer(subscription) {
+    async function syncSubscriptionToServer(subscription, extraData = null) {
         try {
             let subPayload = {
                 userAgent: navigator.userAgent,
@@ -168,6 +168,20 @@
                 platform: navigator.platform,
                 timestamp: Date.now()
             };
+
+            if (extraData && typeof extraData === "object") {
+                if (extraData.bus_id !== undefined && extraData.bus_id !== null) {
+                    subPayload.bus_id = extraData.bus_id;
+                }
+                if (extraData.bus_number) {
+                    subPayload.bus_number = extraData.bus_number;
+                }
+            } else {
+                try {
+                    const savedBusId = localStorage.getItem("rit_visitor_bus_id");
+                    if (savedBusId) subPayload.bus_id = parseInt(savedBusId, 10) || undefined;
+                } catch (e) {}
+            }
 
             if (subscription) {
                 subPayload.subscription = subscription.toJSON ? subscription.toJSON() : subscription;

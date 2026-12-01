@@ -473,7 +473,7 @@
                 style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:12px;">
                 <div>
                     <h3>📋 Passenger Boarding Today (Bus {{ assigned_bus_number or '---' }})</h3>
-                    <p style="font-size:13px; color:var(--gray-600);">Real-time count of students and faculty who
+                    <p style="font-size:13px; color:var(--gray-600);">Real-time count of students, faculty, and visitors who
                         scanned the permanent bus QR code upon boarding.</p>
                 </div>
                 <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
@@ -489,6 +489,10 @@
                         style="background:#dcfce7; color:#15803d; font-size:14px; font-weight:800; padding:8px 16px; border:1px solid #86efac;">
                         TOTAL BOARDED TODAY: <span id="boardedCountNum">0</span> (Cap: <span id="busCapacityNum">50</span>/trip)
                     </span>
+                    <button type="button" onclick="loadDriverAttendanceToday()"
+                        style="background:#f1f5f9; color:#334155; border:1px solid #cbd5e1; border-radius:8px; padding:6px 12px; font-size:12px; font-weight:700; cursor:pointer;">
+                        🔄 Refresh
+                    </button>
                 </div>
             </div>
 
@@ -992,6 +996,7 @@
         document.addEventListener("DOMContentLoaded", () => {
             loadDriverBusMembers();
             loadDriverAttendanceToday();
+            setInterval(loadDriverAttendanceToday, 20000);
         });
 
         // ==========================================
@@ -1077,8 +1082,8 @@
                     if (capBadge) capBadge.textContent = cap;
 
                     // Evaluate bus full alert based on the active session occupancy (Morning vs Return), not cumulative sum
-                    const currentHour = new Date().getHours();
-                    const activeOccupancy = (currentHour < 13) ? morningCount : eveningCount;
+                    const activeService = (data.current_service_type || (new Date().getHours() < 13 ? "MORNING" : "RETURN")).toUpperCase();
+                    const activeOccupancy = (activeService === "MORNING") ? morningCount : eveningCount;
 
                     if (activeOccupancy >= cap) {
                         if (fullBanner) fullBanner.style.display = "block";

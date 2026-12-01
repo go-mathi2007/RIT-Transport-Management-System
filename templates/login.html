@@ -592,9 +592,10 @@
                     <div class="form-group">
                         <label>Institutional College Email (@ritchennai.edu.in) <span class="required">*</span></label>
                         <div style="display:flex; gap:8px;">
-                            <input type="email" id="regEmail" name="email" placeholder="example@cse.ritchennai.edu.in" pattern="[a-zA-Z0-9_.+-]+@(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)*[rR][iI][tT][cC][hH][eE][nN][nN][aA][iI]\.[eE][dD][uU]\.[iI][nN]" title="Please enter your official college email ending in @ritchennai.edu.in or department subdomain (e.g., example@cse.ritchennai.edu.in)" required style="flex:1;">
+                            <input type="email" id="regEmail" name="email" placeholder="example@cse.ritchennai.edu.in" required oninput="validateRegEmailInline(false)" onblur="validateRegEmailInline(true)" style="flex:1;">
                             <button type="button" id="btnSendRegOtp" onclick="handleSendRegOtp()" style="padding:0 14px; background:var(--primary, #075fce); color:#fff; border:none; border-radius:8px; font-weight:600; font-size:13px; cursor:pointer; white-space:nowrap;">Send OTP</button>
                         </div>
+                        <div id="regEmailFeedback" style="font-size:12px; margin-top:6px; font-weight:600; display:none;"></div>
                     </div>
 
                     <!-- OTP Verification Box -->
@@ -767,6 +768,67 @@ function escapeHtml(str) {
     return d.innerHTML;
 }
 
+function isValidInstitutionalEmailJS(rawEmail) {
+    if (!rawEmail) return false;
+    const email = rawEmail.trim().toLowerCase();
+    if (email.length > 254) return false;
+    const atParts = email.split("@");
+    if (atParts.length !== 2) return false;
+    const localPart = atParts[0];
+    const domainPart = atParts[1];
+    if (!localPart || localPart.length > 64) return false;
+    if (localPart.startsWith(".") || localPart.endsWith(".") || localPart.includes("..")) return false;
+    if (!/^[a-zA-Z0-9_.+-]+$/.test(localPart)) return false;
+    const domainPattern = /^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)*ritchennai\.edu\.in$/i;
+    return domainPattern.test(domainPart);
+}
+
+function setRegEmailInlineFeedback(message, type) {
+    const feedbackEl = document.getElementById("regEmailFeedback");
+    const emailEl = document.getElementById("regEmail");
+    if (!feedbackEl) return;
+    if (!message) {
+        feedbackEl.style.display = "none";
+        feedbackEl.textContent = "";
+        if (emailEl) emailEl.style.borderColor = "";
+        return;
+    }
+    feedbackEl.style.display = "block";
+    feedbackEl.textContent = message;
+    if (type === "error") {
+        feedbackEl.style.color = "#dc2626";
+        if (emailEl) emailEl.style.borderColor = "#dc2626";
+    } else if (type === "success") {
+        feedbackEl.style.color = "#16a34a";
+        if (emailEl) emailEl.style.borderColor = "#16a34a";
+    } else {
+        feedbackEl.style.color = "#d97706";
+        if (emailEl) emailEl.style.borderColor = "#d97706";
+    }
+}
+
+function validateRegEmailInline(showErrorIfEmpty = false) {
+    const emailEl = document.getElementById("regEmail");
+    if (!emailEl) return true;
+    const val = emailEl.value.trim();
+    if (!val) {
+        if (showErrorIfEmpty) {
+            setRegEmailInlineFeedback("Please enter a valid email address.", "error");
+        } else {
+            setRegEmailInlineFeedback("", "");
+        }
+        return false;
+    }
+    if (!isValidInstitutionalEmailJS(val)) {
+        if (showErrorIfEmpty || val.includes("@")) {
+            setRegEmailInlineFeedback("Please enter a valid email address.", "error");
+        }
+        return false;
+    }
+    setRegEmailInlineFeedback("", "");
+    return true;
+}
+
 async function handleSendRegOtp() {
     hideAlert();
     const emailEl = document.getElementById("regEmail");
@@ -774,11 +836,14 @@ async function handleSendRegOtp() {
     const btn = document.getElementById("btnSendRegOtp");
     const statusEl = document.getElementById("regOtpStatus");
 
-    const institutionalPattern = /^[a-zA-Z0-9_.+-]+@(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)*ritchennai\.edu\.in$/i;
-    if (!email || !institutionalPattern.test(email)) {
-        showAlert("Email ID not found. Please enter a valid email ID.");
+    if (!email || !isValidInstitutionalEmailJS(email)) {
+        const msg = "Please enter a valid email address.";
+        setRegEmailInlineFeedback(msg, "error");
+        showAlert(msg);
+        emailEl.focus();
         return;
     }
+    setRegEmailInlineFeedback("", "");
 
     btn.disabled = true;
     btn.textContent = "Verifying...";
@@ -793,6 +858,7 @@ async function handleSendRegOtp() {
         if (data.success) {
             const isPending = data.verification_status === "PENDING";
             showAlert(data.message || ("Verification code sent to " + email + ". Please check your inbox."), isPending ? "info" : "success");
+            setRegEmailInlineFeedback(isPending ? "Verification pending: code sent to your email." : "Verification code sent to your email.", isPending ? "info" : "success");
             document.getElementById("regOtpGroup").style.display = "block";
             if (isPending) {
                 statusEl.textContent = "Verification pending: code dispatched to " + email + ". Please enter the 6-digit code.";
@@ -815,12 +881,16 @@ async function handleSendRegOtp() {
                 }
             }, 1000);
         } else {
-            showAlert(data.message || "Email ID not found. Please enter a valid email ID.");
+            const errMsg = data.message || "This email address could not be verified. Please check and enter a valid email address.";
+            setRegEmailInlineFeedback(errMsg, "error");
+            showAlert(errMsg);
             btn.disabled = false;
             btn.textContent = "Send OTP";
         }
     } catch (e) {
-        showAlert("Network error sending verification code.");
+        const netMsg = "Network error sending verification code.";
+        setRegEmailInlineFeedback(netMsg, "error");
+        showAlert(netMsg);
         btn.disabled = false;
         btn.textContent = "Send OTP";
     }
@@ -1103,10 +1173,10 @@ async function handleRegisterSubmit(e) {
     regEmailEl.value = email;
     const mobile = document.getElementById("regMobile").value.trim();
 
-    // Institutional email validation: accepts @ritchennai.edu.in and department subdomains (e.g., @cse.ritchennai.edu.in)
-    const institutionalEmailPattern = /^[a-zA-Z0-9_.+-]+@(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)*ritchennai\.edu\.in$/i;
-    if (!institutionalEmailPattern.test(email)) {
-        showAlert("Email ID not found. Please enter a valid email ID.");
+    if (!isValidInstitutionalEmailJS(email)) {
+        const msg = "Please enter a valid email address.";
+        setRegEmailInlineFeedback(msg, "error");
+        showAlert(msg);
         return;
     }
 

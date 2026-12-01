@@ -483,6 +483,7 @@ def get_bus_boarded_count(bus_id=None, travel_date=None, service_type=None):
         FROM qr_attendance qa
         JOIN users u ON qa.user_id = u.id
         WHERE qa.travel_date = ?
+          AND (qa.status = 'BOARDED' OR qa.status IS NULL)
     """
     params = [travel_date]
     if bus_id:
@@ -491,9 +492,9 @@ def get_bus_boarded_count(bus_id=None, travel_date=None, service_type=None):
     if service_type and str(service_type).strip().upper() not in ["ALL", ""]:
         st = str(service_type).strip().upper()
         if st in ("RETURN", "EVENING"):
-            query += " AND UPPER(qa.service_type) IN ('RETURN', 'EVENING')"
+            query += " AND COALESCE(UPPER(qa.service_type), 'MORNING') IN ('RETURN', 'EVENING')"
         else:
-            query += " AND UPPER(qa.service_type) = ?"
+            query += " AND COALESCE(UPPER(qa.service_type), 'MORNING') = ?"
             params.append(st)
     count = conn.execute(query, params).fetchone()["c"]
     conn.close()
@@ -520,9 +521,9 @@ def get_bus_visitor_count(bus_id=None, travel_date=None, service_type=None, visi
         if service_type and str(service_type).strip().upper() not in ["ALL", ""]:
             st = str(service_type).strip().upper()
             if st in ("RETURN", "EVENING"):
-                query += " AND UPPER(service_type) IN ('RETURN', 'EVENING')"
+                query += " AND COALESCE(UPPER(service_type), 'MORNING') IN ('RETURN', 'EVENING')"
             else:
-                query += " AND UPPER(service_type) = ?"
+                query += " AND COALESCE(UPPER(service_type), 'MORNING') = ?"
                 params.append(st)
         if visitor_type and str(visitor_type).strip():
             query += " AND LOWER(visitor_type) = ?"
@@ -603,6 +604,80 @@ def get_authoritative_boarding_counts(bus_id=None, travel_date=None):
         "return_registered": return_reg,
         "return_visitors": return_vis
     }
+
+
+def trigger_bus_full_attendance_notification(bus_id, bus_number, service_type, travel_date, active_occupancy, capacity):
+    """
+    Triggers a single Morning or Return BUS_FULL Chrome notification (plus in-app notification)
+    when a bus reaches passenger capacity for a specific service and date.
+    Atomically deduplicated per (bus_id, travel_date, service_type) via bus_full_alert_logs
+    so subsequent scans never spam duplicates, while automatically resetting for the next
+    service (Morning vs Return) or next travel date.
+    """
+    if not bus_id or capacity is None or active_occupancy < capacity:
+        return False
+
+    svc = str(service_type or get_current_service_type()).strip().upper()
+    svc = "RETURN" if svc in ("RETURN", "EVENING") else "MORNING"
+    t_date = travel_date or get_today_date_str()
+
+    conn = get_connection()
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS bus_full_alert_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bus_id INTEGER NOT NULL,
+                travel_date TEXT NOT NULL,
+                service_type TEXT NOT NULL,
+                triggered_at TEXT NOT NULL,
+                UNIQUE(bus_id, travel_date, service_type)
+            )
+        """)
+        existing = conn.execute("""
+            SELECT id FROM bus_full_alert_logs
+            WHERE bus_id = ? AND travel_date = ? AND service_type = ?
+            LIMIT 1
+        """, (bus_id, t_date, svc)).fetchone()
+        if existing:
+            return False
+
+        cur = conn.execute("""
+            INSERT OR IGNORE INTO bus_full_alert_logs (bus_id, travel_date, service_type, triggered_at)
+            VALUES (?, ?, ?, ?)
+        """, (bus_id, t_date, svc, get_kolkata_str()))
+        conn.commit()
+        if getattr(cur, "rowcount", 1) == 0:
+            return False
+    except Exception as e:
+        err_msg = str(e).lower()
+        if "unique" in err_msg or "constraint" in err_msg:
+            return False
+        app.logger.warning(f"Bus full deduplication check failed: {e}")
+        return False
+    finally:
+        conn.close()
+
+    if svc == "MORNING":
+        title = f"Bus {bus_number} \u2013 Morning FULL"
+        message = "Morning boarding has reached full capacity."
+    else:
+        title = f"Bus {bus_number} \u2013 Return FULL"
+        message = "Return boarding has reached full capacity."
+
+    broadcast_operational_notification(
+        alert_type="BUS_FULL",
+        title=title,
+        message=message,
+        bus_id=bus_id,
+        metadata={
+            "bus_number": bus_number,
+            "capacity": capacity,
+            "boarded": active_occupancy,
+            "service_type": svc,
+            "date": t_date
+        }
+    )
+    return True
 
 
 # ============================================================
@@ -827,7 +902,9 @@ def dispatch_web_push_notification(recipient_user_ids, alert_type, title, messag
                 else:
                     target_url = "/"
 
-            push_tag = f"rit-{alert_type.lower()}-{bus_id or 'gen'}-{int(time.time() // 60)}"
+            svc_tag = str(meta.get("service_type") or "").strip().lower()
+            tag_mid = f"{bus_id or 'gen'}-{svc_tag}" if svc_tag else f"{bus_id or 'gen'}"
+            push_tag = f"rit-{alert_type.lower()}-{tag_mid}-{int(time.time() // 60)}"
             now_ts = int(time.time() * 1000)
             now_str = get_kolkata_str()
 
@@ -849,19 +926,32 @@ def dispatch_web_push_notification(recipient_user_ids, alert_type, title, messag
             payload_json = json.dumps(payload_dict)
 
             uids = [u for u in (recipient_user_ids or []) if u is not None]
-            if not uids:
+            include_guest_bus = bool(alert_type == "BUS_FULL" and bus_id)
+            if not uids and not include_guest_bus:
                 return
 
             app.logger.info(f"WebPush dispatch started: alert_type={alert_type}, target_user_ids={len(uids)}")
 
-            placeholders = ",".join("?" for _ in uids)
+            subs = []
             conn = get_connection()
             try:
-                subs = conn.execute(f"""
-                    SELECT id, user_id, role, endpoint, p256dh, auth, subscription_json
-                    FROM web_push_subscriptions
-                    WHERE is_active = 1 AND user_id IN ({placeholders})
-                """, uids).fetchall()
+                if uids:
+                    placeholders = ",".join("?" for _ in uids)
+                    subs.extend(conn.execute(f"""
+                        SELECT id, user_id, role, endpoint, p256dh, auth, subscription_json
+                        FROM web_push_subscriptions
+                        WHERE is_active = 1 AND user_id IN ({placeholders})
+                    """, uids).fetchall())
+                if include_guest_bus:
+                    try:
+                        guest_subs = conn.execute("""
+                            SELECT id, user_id, role, endpoint, p256dh, auth, subscription_json
+                            FROM web_push_subscriptions
+                            WHERE is_active = 1 AND role = 'guest' AND bus_id = ?
+                        """, (bus_id,)).fetchall()
+                        subs.extend(guest_subs)
+                    except Exception:
+                        pass
             finally:
                 conn.close()
 
@@ -1048,10 +1138,32 @@ def _apply_turso_safe_additive_migrations():
             conn.execute("ALTER TABLE web_push_subscriptions ADD COLUMN last_delivery_at TEXT")
         if "last_status" not in wps_cols:
             conn.execute("ALTER TABLE web_push_subscriptions ADD COLUMN last_status TEXT")
+        if "bus_id" not in wps_cols:
+            conn.execute("ALTER TABLE web_push_subscriptions ADD COLUMN bus_id INTEGER")
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_push_user_active ON web_push_subscriptions(user_id, is_active)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_push_endpoint ON web_push_subscriptions(endpoint)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_push_role_active ON web_push_subscriptions(role, is_active)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_push_guest_bus ON web_push_subscriptions(role, bus_id, is_active)")
+
+        # Safe additive migrations for Bus FULL deduplication logs
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS bus_full_alert_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bus_id INTEGER NOT NULL,
+                travel_date TEXT NOT NULL,
+                service_type TEXT NOT NULL,
+                triggered_at TEXT NOT NULL,
+                UNIQUE(bus_id, travel_date, service_type)
+            )
+        """)
+
+        # Safe additive migrations for Admin credential versioning & security
+        u_cols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
+        if "credential_version" not in u_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN credential_version INTEGER NOT NULL DEFAULT 1")
+        if "credentials_customized" not in u_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN credentials_customized INTEGER NOT NULL DEFAULT 0")
 
         # Backfill existing rows if endpoint is NULL
         existing_wps = conn.execute("SELECT id, subscription_json FROM web_push_subscriptions WHERE endpoint IS NULL").fetchall()
@@ -1269,7 +1381,9 @@ def setup_database():
         "password_hash": "BLOB",
         "salt": "BLOB",
         "is_active": "INTEGER NOT NULL DEFAULT 1",
-        "updated_at": "TEXT"
+        "updated_at": "TEXT",
+        "credential_version": "INTEGER NOT NULL DEFAULT 1",
+        "credentials_customized": "INTEGER NOT NULL DEFAULT 0"
     }
     for col_name, col_def in needed_user_cols.items():
         if col_name not in user_cols:
@@ -1656,6 +1770,19 @@ def setup_database():
         cursor.execute("ALTER TABLE web_push_subscriptions ADD COLUMN last_delivery_at TEXT")
     if "last_status" not in wps_cols:
         cursor.execute("ALTER TABLE web_push_subscriptions ADD COLUMN last_status TEXT")
+    if "bus_id" not in wps_cols:
+        cursor.execute("ALTER TABLE web_push_subscriptions ADD COLUMN bus_id INTEGER")
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS bus_full_alert_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bus_id INTEGER NOT NULL,
+            travel_date TEXT NOT NULL,
+            service_type TEXT NOT NULL,
+            triggered_at TEXT NOT NULL,
+            UNIQUE(bus_id, travel_date, service_type)
+        )
+    """)
 
     # Backfill existing rows if endpoint is NULL
     existing_wps = cursor.execute("SELECT id, subscription_json FROM web_push_subscriptions WHERE endpoint IS NULL").fetchall()
@@ -1678,6 +1805,7 @@ def setup_database():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_user_active ON web_push_subscriptions(user_id, is_active)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_endpoint ON web_push_subscriptions(endpoint)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_role_active ON web_push_subscriptions(role, is_active)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_guest_bus ON web_push_subscriptions(role, bus_id, is_active)")
 
     connection.commit()
     connection.close()
@@ -2954,7 +3082,7 @@ def broadcast_operational_notification(alert_type, title, message, bus_id=None, 
         conn.commit()
 
         # Trigger real-time Chrome Web Push notifications to all active subscriptions of recipient users
-        if recipient_user_ids:
+        if recipient_user_ids or (alert_type == "BUS_FULL" and bus_id):
             dispatch_web_push_notification(
                 recipient_user_ids=recipient_user_ids,
                 alert_type=alert_type,
@@ -3108,6 +3236,37 @@ def check_session_integrity():
                 return jsonify({"success": False, "message": "Your Transport Incharge account has been removed or deactivated. Please contact Administrator."}), 401
             flash("Your Transport Incharge account has been removed or deactivated. Please contact Administrator.", "danger")
             return redirect(url_for("transport_incharge_login"))
+
+    elif user_type == "admin":
+        if request.endpoint in ("static", "admin_login", "logout"):
+            return None
+        if user_id and "credential_version" in session:
+            conn = get_connection()
+            try:
+                adm = conn.execute("""
+                    SELECT id, is_active, COALESCE(credential_version, 1) as credential_version
+                    FROM users
+                    WHERE id = ? AND role = 'admin'
+                """, (user_id,)).fetchone()
+            except Exception:
+                adm = None
+            finally:
+                conn.close()
+
+            if adm:
+                try:
+                    sess_ver = int(session.get("credential_version") or 1)
+                    db_ver = int(adm["credential_version"] or 1)
+                except (TypeError, ValueError):
+                    sess_ver, db_ver = -1, 0
+
+                if adm["is_active"] != 1 or sess_ver != db_ver:
+                    session.clear()
+                    msg = "Administrator credentials were updated. Please sign in again with your new credentials."
+                    if request.path.startswith("/api/"):
+                        return jsonify({"success": False, "message": msg}), 401
+                    flash(msg, "warning")
+                    return redirect(url_for("admin_login"))
 
 
 @app.route("/transport-incharge/dashboard")
@@ -3389,6 +3548,7 @@ def incharge_all_bus_status():
     result = []
     rit_lat, rit_lon = 13.0082, 80.0035
 
+    current_service = get_current_service_type()
     for b in buses:
         bus_id = b["id"]
 
@@ -3399,7 +3559,8 @@ def incharge_all_bus_status():
         return_boarded = auth_counts["return_boarded"]
 
         cap = b["capacity"]
-        is_full = boarded_today >= cap
+        active_service_boarded = morning_boarded if current_service == "MORNING" else return_boarded
+        is_full = active_service_boarded >= cap
         cap_status = "BUS FULL" if is_full else "SEATS AVAILABLE"
 
         # 2. Tracking status & running status
@@ -3773,14 +3934,15 @@ def driver_scan_qr():
 
     conn.close()
 
-    # Trigger Bus Full alert if full
+    # Trigger single Bus Full alert if full (deduplicated per bus/date/service)
     if is_full:
-        broadcast_operational_notification(
-            alert_type="BUS_FULL",
-            title=f"🚨 Bus Full Alert: Bus {bus['bus_number']}",
-            message=f"Bus {bus['bus_number']} ({bus['route_name']}) has reached maximum seating capacity ({active_occupancy}/{capacity} boarded for {service_type.capitalize()} service).",
+        trigger_bus_full_attendance_notification(
             bus_id=driver_bus_id,
-            metadata={"bus_number": bus["bus_number"], "capacity": capacity, "boarded": active_occupancy, "service_type": service_type}
+            bus_number=bus["bus_number"],
+            service_type=service_type,
+            travel_date=today_str,
+            active_occupancy=active_occupancy,
+            capacity=capacity
         )
 
     return jsonify({
@@ -3837,6 +3999,7 @@ def admin_get_bus_qr_codes():
         boarded_today = auth_counts["total_boarded"]
         morning_boarded = auth_counts["morning_boarded"]
         return_boarded = auth_counts["return_boarded"]
+        active_service_occ = morning_boarded if get_current_service_type() == "MORNING" else return_boarded
 
         result.append({
             "id": b["id"],
@@ -3847,7 +4010,7 @@ def admin_get_bus_qr_codes():
             "total_boarded_today": boarded_today,
             "morning_boarded": morning_boarded,
             "return_boarded": return_boarded,
-            "is_full": boarded_today >= b["capacity"]
+            "is_full": active_service_occ >= b["capacity"]
         })
 
     conn.close()
@@ -4051,21 +4214,14 @@ def passenger_scan_bus_qr():
 
     # Trigger single Bus Full alert if capacity reached
     if is_full:
-        conn_alert = get_connection()
-        existing_full_alert = conn_alert.execute("""
-            SELECT id FROM app_notifications
-            WHERE alert_type = 'BUS_FULL' AND bus_id = ? AND metadata LIKE ? AND created_at LIKE ?
-        """, (bus["id"], f"%{service_type}%", f"{today_str}%")).fetchone()
-        conn_alert.close()
-
-        if not existing_full_alert:
-            broadcast_operational_notification(
-                alert_type="BUS_FULL",
-                title=f"🚨 Bus Full Alert: Bus {bus['bus_number']}",
-                message=f"Bus {bus['bus_number']} ({bus['route_name']}) has reached maximum seating capacity ({new_service_boarded}/{capacity} boarded) for {service_type} service.",
-                bus_id=bus["id"],
-                metadata={"bus_number": bus["bus_number"], "capacity": capacity, "boarded": new_service_boarded, "service_type": service_type, "date": today_str}
-            )
+        trigger_bus_full_attendance_notification(
+            bus_id=bus["id"],
+            bus_number=bus["bus_number"],
+            service_type=service_type,
+            travel_date=today_str,
+            active_occupancy=new_service_boarded,
+            capacity=capacity
+        )
 
     return jsonify({
         "success": True,
@@ -4273,6 +4429,7 @@ def get_attendance_reports():
     return jsonify({
         "success": True,
         "date": raw_date,
+        "current_service_type": get_current_service_type(),
         "total_records": len(all_attendance),
         "total_boarded_today": total_boarded_today,
         "total_morning_today": total_morning_today,
@@ -4331,17 +4488,18 @@ def buses_seat_availability():
         active_members = get_bus_active_member_count(b["id"], conn)
         cap = b["capacity"]
         stats = get_bus_seat_capacity_and_occupancy(b["id"], today_str)
-        parent_vis = stats["parent_visitors"] if stats else 0
-        student_vis = stats["student_visitors"] if stats else 0
-        total_vis = stats["total_visitors"] if stats else 0
-        registered_occ = stats["registered_occupancy"] if stats else 0
-        total_boarded = stats["total_occupancy"] if stats else (registered_occ + total_vis)
+        active_service_boarded = stats["total_occupancy"] if stats else 0
         seats_available = stats["available_seats"] if stats else max(0, cap - active_members)
         is_full = stats["is_full"] if stats else (seats_available <= 0)
         status = "BUS FULL" if is_full else "SEATS AVAILABLE"
         auth_counts = get_authoritative_boarding_counts(b["id"], today_str)
         morning_boarded = auth_counts["morning_boarded"]
         return_boarded = auth_counts["return_boarded"]
+        total_boarded = auth_counts["total_boarded"]
+        registered_occ = auth_counts["morning_registered"] + auth_counts["return_registered"]
+        parent_vis = get_bus_visitor_count(b["id"], today_str, None, "parent")
+        student_vis = get_bus_visitor_count(b["id"], today_str, None, "student")
+        total_vis = auth_counts["morning_visitors"] + auth_counts["return_visitors"]
         result.append({
             "id": b["id"],
             "bus_id": b["id"],
@@ -4350,6 +4508,7 @@ def buses_seat_availability():
             "capacity": cap,
             "active_members": active_members,
             "total_boarded_today": total_boarded,
+            "active_service_boarded": active_service_boarded,
             "morning_boarded": morning_boarded,
             "return_boarded": return_boarded,
             "registered_boarded": registered_occ,
@@ -4993,24 +5152,40 @@ def push_subscribe():
     sub_json = json.dumps(data)
     now_str = get_kolkata_str()
 
+    # Optional bus_id / bus_number for visitor (guest) bus-specific notifications
+    sub_bus_id = None
+    raw_bus_id = data.get("bus_id")
+    raw_bus_num = (data.get("bus_number") or "").strip()
+
     conn = get_connection()
     try:
-        existing = conn.execute("SELECT id, user_id, role FROM web_push_subscriptions WHERE endpoint = ?", (endpoint,)).fetchone()
+        if raw_bus_id is not None and str(raw_bus_id).strip() != "":
+            try:
+                sub_bus_id = int(raw_bus_id)
+            except (ValueError, TypeError):
+                sub_bus_id = None
+        elif raw_bus_num:
+            b_row = conn.execute("SELECT id FROM buses WHERE UPPER(trim(bus_number)) = UPPER(trim(?))", (raw_bus_num,)).fetchone()
+            if b_row:
+                sub_bus_id = b_row["id"]
+
+        existing = conn.execute("SELECT id, user_id, role, bus_id FROM web_push_subscriptions WHERE endpoint = ?", (endpoint,)).fetchone()
         if existing:
             target_user_id = user_id if user_id is not None else existing["user_id"]
             target_role = role if role != "guest" else existing["role"]
+            target_bus_id = sub_bus_id if sub_bus_id is not None else existing["bus_id"]
             conn.execute("""
                 UPDATE web_push_subscriptions
-                SET user_id = ?, role = ?, p256dh = ?, auth = ?, subscription_json = ?,
+                SET user_id = ?, role = ?, bus_id = ?, p256dh = ?, auth = ?, subscription_json = ?,
                     device_info = ?, is_active = 1, updated_at = ?
                 WHERE id = ?
-            """, (target_user_id, target_role, p256dh, auth, sub_json, device_info, now_str, existing["id"]))
+            """, (target_user_id, target_role, target_bus_id, p256dh, auth, sub_json, device_info, now_str, existing["id"]))
             app.logger.info(f"WebPush subscribe: UPDATED sub id={existing['id']} for user_id={target_user_id}, role={target_role} (endpoint prefix: {ep_prefix})")
         else:
             conn.execute("""
-                INSERT INTO web_push_subscriptions (user_id, role, endpoint, p256dh, auth, subscription_json, device_info, is_active, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-            """, (user_id, role, endpoint, p256dh, auth, sub_json, device_info, now_str, now_str))
+                INSERT INTO web_push_subscriptions (user_id, role, bus_id, endpoint, p256dh, auth, subscription_json, device_info, is_active, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """, (user_id, role, sub_bus_id, endpoint, p256dh, auth, sub_json, device_info, now_str, now_str))
             app.logger.info(f"WebPush subscribe: INSERTED new sub for user_id={user_id}, role={role} (endpoint prefix: {ep_prefix})")
         conn.commit()
     finally:
@@ -5107,16 +5282,16 @@ def verify_institutional_mailbox(email: str) -> tuple:
     Validates institutional mailbox existence before sending registration OTP.
     Returns (status, message):
       - 'VALID': Mailbox confirmed to exist on institutional MX server (250 OK).
-      - 'INVALID': Address format invalid or confirmed non-existent (550 NoSuchUser).
+      - 'INVALID': Address format invalid or confirmed non-existent / disposable.
       - 'INDETERMINATE': Server could not determine existence (port blocked, timeout, greylisting).
         Does NOT falsely reject the address.
     """
     if not email or not isinstance(email, str):
-        return "INVALID", "Email ID not found. Please enter a valid email ID."
+        return "INVALID", "Please enter a valid email address."
 
     email_clean = email.strip().lower()
     if not is_valid_institutional_email(email_clean):
-        return "INVALID", "Email ID not found. Please enter a valid email ID."
+        return "INVALID", "Please enter a valid email address."
 
     # External Kickbox email verification when enabled via environment variables.
     # The integration must remain disabled unless KICKBOX_VERIFICATION_ENABLED is 'true'
@@ -5141,21 +5316,21 @@ def verify_institutional_mailbox(email: str) -> tuple:
             with urllib.request.urlopen(req, timeout=3) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
 
-                # Reject registration ONLY when all conditions hold:
+                # Reject registration when confirmed disposable or confirmed nonexistent mailbox:
                 # - HTTP response is successful
                 # - JSON parsing succeeds
                 # - success is exactly True
-                # - result is exactly 'undeliverable'
-                # - reason is exactly 'rejected_email'
-                # - accept_all is not True
-                if (
-                    data.get("success") is True
-                    and data.get("result") == "undeliverable"
-                    and data.get("reason") == "rejected_email"
-                    and not data.get("accept_all")
+                # - disposable is True, OR (result == 'undeliverable' and reason == 'rejected_email' and not accept_all)
+                if data.get("success") is True and (
+                    data.get("disposable") is True
+                    or (
+                        data.get("result") == "undeliverable"
+                        and data.get("reason") == "rejected_email"
+                        and not data.get("accept_all")
+                    )
                 ):
-                    app.logger.info("Kickbox verified nonexistent mailbox (rejected_email): rejecting registration")
-                    return "INVALID", "Mail not found. Please enter a valid mail ID."
+                    app.logger.info("Kickbox verified nonexistent or disposable mailbox: rejecting registration")
+                    return "INVALID", "This email address could not be verified. Please check and enter a valid email address."
 
                 if data.get("success") is True and data.get("result") == "deliverable":
                     return "VALID", "Mailbox exists and verified."
@@ -5192,7 +5367,7 @@ def verify_institutional_mailbox(email: str) -> tuple:
                 if code == 250:
                     return "VALID", "Mailbox exists and verified."
                 if 550 <= code < 560:
-                    return "INVALID", "Email ID not found. Please enter a valid email ID."
+                    return "INVALID", "This email address could not be verified. Please check and enter a valid email address."
                 if 400 <= code < 500:
                     return "INDETERMINATE", "Email verification is pending. Please check your inbox or try again shortly."
             finally:
@@ -5306,7 +5481,7 @@ def auth_register_send_otp():
     if not is_valid_institutional_email(email):
         return jsonify({
             "success": False,
-            "message": "Email ID not found. Please enter a valid email ID."
+            "message": "Please enter a valid email address."
         }), 400
 
     conn = get_connection()
@@ -5334,7 +5509,7 @@ def auth_register_send_otp():
         conn.close()
         return jsonify({
             "success": False,
-            "message": v_msg or "Mail not found. Please enter a valid mail ID."
+            "message": v_msg or "This email address could not be verified. Please check and enter a valid email address."
         }), 400
 
     # Generate cryptographically secure 6-digit OTP
@@ -5369,7 +5544,7 @@ def auth_register_send_otp():
             # Gmail API synchronously rejected the request citing the recipient address
             return jsonify({
                 "success": False,
-                "message": "Mail not found. Please enter a valid mail ID."
+                "message": "This email address could not be verified. Please check and enter a valid email address."
             }), 400
         # All other send failures (network, rate limit, 400 MIME error, 5xx) → generic message
         return jsonify({
@@ -5510,7 +5685,7 @@ def auth_register():
     if not is_valid_institutional_email(email):
         return jsonify({
             "success": False,
-            "message": "Email ID not found. Please enter a valid email ID."
+            "message": "Please enter a valid email address."
         }), 400
 
     clean_mobile = re.sub(r"\D", "", mobile)
@@ -5668,8 +5843,9 @@ def auth_login():
 
     connection = get_connection()
     user = connection.execute("""
-        SELECT id, role, name, register_number, email, mobile, department, academic_year, class_section,
-               bus_id, boarding_point_id, password_hash, salt, is_active, lifecycle_status, deactivation_reason
+        SELECT id, role, name, register_number, email, username, mobile, department, academic_year, class_section,
+               bus_id, boarding_point_id, password_hash, salt, is_active, lifecycle_status, deactivation_reason,
+               COALESCE(credential_version, 1) as credential_version
         FROM users
         WHERE (
             lower(trim(register_number)) = lower(trim(?))
@@ -5683,6 +5859,16 @@ def auth_login():
 
     if not user:
         return jsonify({"success": False, "message": "Invalid credentials or account does not exist."}), 401
+
+    if user["role"] == "admin":
+        li_low = login_id.strip().lower()
+        allowed_admin_ids = {
+            (user["username"] or "").strip().lower(),
+            (user["email"] or "").strip().lower(),
+            (user["register_number"] or "").strip().lower(),
+        } - {""}
+        if li_low not in allowed_admin_ids:
+            return jsonify({"success": False, "message": "Invalid credentials or account does not exist."}), 401
 
     if requested_role and user["role"] != requested_role:
         return jsonify({"success": False, "message": f"This account is registered as {user['role'].capitalize()}, not {requested_role.capitalize()}."}), 403
@@ -5709,6 +5895,7 @@ def auth_login():
     session["register_number"] = user["register_number"]
     session["email"] = user["email"]
     session["class_section"] = user["class_section"]
+    session["credential_version"] = int(user["credential_version"] or 1)
 
     redirect_url = "/student" if user["role"] == "student" else ("/faculty" if user["role"] == "faculty" else "/admin")
     return jsonify({
@@ -8612,8 +8799,18 @@ def admin_login():
     password = (data.get("password") or "").strip()
 
     conn = get_connection()
+    primary_admin = conn.execute("""
+        SELECT id, name, username, COALESCE(credential_version, 1) as credential_version,
+               COALESCE(credentials_customized, 0) as credentials_customized
+        FROM users
+        WHERE role = 'admin' AND is_active = 1
+        ORDER BY id ASC LIMIT 1
+    """).fetchone()
+
     admin_user = conn.execute("""
-        SELECT id, name, username, register_number, email, password_hash, salt, is_active
+        SELECT id, name, username, register_number, email, password_hash, salt, is_active,
+               COALESCE(credential_version, 1) as credential_version,
+               COALESCE(credentials_customized, 0) as credentials_customized
         FROM users
         WHERE role = 'admin' AND is_active = 1
           AND (lower(trim(username)) = lower(trim(?))
@@ -8621,22 +8818,28 @@ def admin_login():
                OR lower(trim(email)) = lower(trim(?)))
     """, (username, username, username)).fetchone()
 
-    # Case 1: Configured default credentials
-    if username == ADMIN_USERNAME and password == ADMIN_PASSWORD:
+    # Case 1: Configured default credentials ONLY when admin credentials have NOT been customized yet
+    is_customized = bool(primary_admin and primary_admin["credentials_customized"])
+    if not is_customized and username == ADMIN_USERNAME and password == ADMIN_PASSWORD:
         session.clear()
         session["user_type"] = "admin"
-        session["user_id"] = admin_user["id"] if admin_user else 1
-        session["user_name"] = admin_user["name"] if admin_user else "Administrator"
+        session["role"] = "admin"
+        session["user_id"] = admin_user["id"] if admin_user else (primary_admin["id"] if primary_admin else 1)
+        session["user_name"] = admin_user["name"] if admin_user else (primary_admin["name"] if primary_admin else "Administrator")
+        session["credential_version"] = int((admin_user["credential_version"] if admin_user else (primary_admin["credential_version"] if primary_admin else 1)) or 1)
         conn.close()
         return jsonify({"success": True, "redirect": "/admin"})
 
-    # Case 2: Multi-admin support using password hash in users table
+    # Case 2: Database-backed admin authentication (PBKDF2 hash verification)
     if admin_user and admin_user["password_hash"] and admin_user["salt"]:
         if verify_password(password, admin_user["salt"], admin_user["password_hash"]):
             session.clear()
             session["user_type"] = "admin"
+            session["role"] = "admin"
             session["user_id"] = admin_user["id"]
             session["user_name"] = admin_user["name"] or "Administrator"
+            session["email"] = admin_user["email"] or ""
+            session["credential_version"] = int(admin_user["credential_version"] or 1)
             conn.close()
             return jsonify({"success": True, "redirect": "/admin"})
 
@@ -8708,6 +8911,7 @@ def admin_get_profile():
             "id": admin["id"],
             "name": admin["name"] or "BusMate Administrator",
             "full_name": admin["name"] or "BusMate Administrator",
+            "username": admin["username"] or "admin",
             "staff_code": admin["register_number"] or admin["username"] or "ADMIN001",
             "email": admin["email"] or "",
             "phone": admin["phone"] or "",
@@ -8808,6 +9012,176 @@ def admin_update_profile():
             "role": "System Administrator",
             "updated_at": now_str
         }
+    })
+
+
+@app.route("/api/admin/credentials", methods=["POST"])
+def admin_update_credentials():
+    """
+    Authorized Admin updates login credentials (email, username, and/or password) atomically.
+    - Verifies current_password before any change (never locks out admin on failure).
+    - Validates institutional email format and username format.
+    - Enforces uniqueness across users table (email, username, register_number).
+    - Hashes password with PBKDF2-HMAC-SHA256 (500,000 iterations) and fresh 16-byte salt.
+    - Permanently disables default ADMIN_USERNAME/ADMIN_PASSWORD fallback (credentials_customized = 1).
+    - Increments credential_version and clears current session so all old-credential sessions are invalidated.
+    """
+    if session.get("user_type") != "admin":
+        return jsonify({"success": False, "message": "Admin authorization required."}), 403
+
+    data = request.get_json(silent=True) or request.form
+    current_password = (data.get("current_password") or "").strip()
+    new_email = (data.get("new_email") or data.get("email") or "").strip().lower()
+    new_username = (data.get("new_username") or data.get("username") or "").strip()
+    new_password = (data.get("new_password") or data.get("password") or "").strip()
+    confirm_password = (data.get("confirm_password") or new_password).strip()
+
+    if not current_password:
+        return jsonify({"success": False, "message": "Current password is required to update login credentials."}), 400
+
+    if not new_email and not new_username and not new_password:
+        return jsonify({"success": False, "message": "Please provide a new email, username, or password to update."}), 400
+
+    if new_email and not is_valid_institutional_email(new_email):
+        return jsonify({"success": False, "message": "Please enter a valid institutional email address (@ritchennai.edu.in)."}), 400
+
+    if new_username and (len(new_username) < 3 or len(new_username) > 64 or not re.match(r"^[a-zA-Z0-9_.+\-@]{3,64}$", new_username)):
+        return jsonify({"success": False, "message": "Username must be 3-64 characters and contain only letters, digits, or . _ + - @."}), 400
+
+    if new_password:
+        if len(new_password) < 6:
+            return jsonify({"success": False, "message": "New password must be at least 6 characters long."}), 400
+        if new_password != confirm_password:
+            return jsonify({"success": False, "message": "New password and confirmation do not match."}), 400
+
+    conn = get_connection()
+    try:
+        admin_id = session.get("user_id")
+        current_admin = None
+        if admin_id:
+            current_admin = conn.execute("""
+                SELECT id, name, username, register_number, email, password_hash, salt,
+                       COALESCE(credential_version, 1) as credential_version,
+                       COALESCE(credentials_customized, 0) as credentials_customized
+                FROM users
+                WHERE id = ? AND role = 'admin' AND is_active = 1
+            """, (admin_id,)).fetchone()
+        if not current_admin:
+            current_admin = conn.execute("""
+                SELECT id, name, username, register_number, email, password_hash, salt,
+                       COALESCE(credential_version, 1) as credential_version,
+                       COALESCE(credentials_customized, 0) as credentials_customized
+                FROM users
+                WHERE role = 'admin' AND is_active = 1
+                ORDER BY id ASC LIMIT 1
+            """).fetchone()
+
+        if not current_admin:
+            conn.close()
+            return jsonify({"success": False, "message": "Administrator account record not found."}), 404
+
+        target_id = current_admin["id"]
+
+        # Verify current password
+        is_customized = bool(current_admin["credentials_customized"])
+        pwd_ok = False
+        if not is_customized and current_password == ADMIN_PASSWORD:
+            pwd_ok = True
+        elif current_admin["password_hash"] and current_admin["salt"]:
+            pwd_ok = verify_password(current_password, current_admin["salt"], current_admin["password_hash"])
+
+        if not pwd_ok:
+            conn.close()
+            return jsonify({"success": False, "message": "Current password is incorrect. No changes were made."}), 401
+
+        final_email = new_email or (current_admin["email"] or "").strip().lower()
+        # If email changed without specifying a separate username, keep username synced or update if it was 'admin' / old email
+        if new_username:
+            final_username = new_username
+        elif new_email and (current_admin["username"] in ("admin", current_admin["email"], None, "")):
+            final_username = new_email
+        else:
+            final_username = current_admin["username"]
+
+        # Uniqueness check for email across all other users
+        if final_email:
+            dup_email = conn.execute("""
+                SELECT id FROM users
+                WHERE (lower(trim(email)) = lower(trim(?)) OR lower(trim(username)) = lower(trim(?)))
+                  AND id != ?
+            """, (final_email, final_email, target_id)).fetchone()
+            if dup_email:
+                conn.close()
+                return jsonify({"success": False, "message": "This email address is already in use by another account."}), 409
+
+        # Uniqueness check for username across all other users
+        if final_username:
+            dup_user = conn.execute("""
+                SELECT id FROM users
+                WHERE (lower(trim(username)) = lower(trim(?))
+                       OR lower(trim(email)) = lower(trim(?))
+                       OR lower(trim(register_number)) = lower(trim(?)))
+                  AND id != ?
+            """, (final_username, final_username, final_username, target_id)).fetchone()
+            if dup_user:
+                conn.close()
+                return jsonify({"success": False, "message": "This username is already in use by another account."}), 409
+
+        # Hash new password (or materialize current_password hash if transitioning from default fallback)
+        if new_password:
+            new_salt = secrets.token_bytes(16)
+            new_hash = hash_password(new_password, new_salt)
+        elif not is_customized or not current_admin["password_hash"] or not current_admin["salt"]:
+            new_salt = secrets.token_bytes(16)
+            new_hash = hash_password(current_password, new_salt)
+        else:
+            new_salt = current_admin["salt"]
+            new_hash = current_admin["password_hash"]
+
+        new_version = int(current_admin["credential_version"] or 1) + 1
+        now_str = get_kolkata_str()
+
+        conn.execute("""
+            UPDATE users
+            SET email = ?,
+                username = ?,
+                password_hash = ?,
+                salt = ?,
+                credential_version = ?,
+                credentials_customized = 1,
+                updated_at = ?
+            WHERE id = ?
+        """, (final_email, final_username, new_hash, new_salt, new_version, now_str, target_id))
+
+        client_ip = request.remote_addr or "127.0.0.1"
+        details = f"Admin credentials updated: username='{final_username}', email='{final_email}', password_changed={bool(new_password)}, credential_version={new_version}"
+        conn.execute("""
+            INSERT INTO admin_audit_logs (admin_id, action, details, ip_address, created_at)
+            VALUES (?, 'ADMIN_CREDENTIALS_UPDATE', ?, ?, ?)
+        """, (target_id, details, client_ip, now_str))
+
+        conn.commit()
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        app.logger.error(f"Admin credential update failed safely: {e}")
+        conn.close()
+        return jsonify({"success": False, "message": "Failed to update credentials safely. Existing credentials remain unchanged."}), 500
+
+    conn.close()
+
+    # Invalidate current session so caller must authenticate with the new credentials
+    session.clear()
+
+    return jsonify({
+        "success": True,
+        "message": "Admin credentials updated successfully. Please sign in with your new credentials.",
+        "relogin_required": True,
+        "redirect": "/admin/login",
+        "username": final_username,
+        "email": final_email
     })
 
 
@@ -8933,6 +9307,16 @@ def visitor_scan_bus_qr():
 
     updated_stats = get_bus_seat_capacity_and_occupancy(bus["id"], today_str, service_type)
     auth_counts = get_authoritative_boarding_counts(bus["id"], today_str)
+    active_occupancy = auth_counts["morning_boarded"] if service_type == "MORNING" else auth_counts["return_boarded"]
+    if updated_stats and updated_stats.get("is_full"):
+        trigger_bus_full_attendance_notification(
+            bus_id=bus["id"],
+            bus_number=bus["bus_number"],
+            service_type=service_type,
+            travel_date=today_str,
+            active_occupancy=active_occupancy,
+            capacity=bus["capacity"]
+        )
 
     return jsonify({
         "success": True,
