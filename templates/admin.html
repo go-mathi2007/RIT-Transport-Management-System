@@ -3126,10 +3126,10 @@
 
             tbody.innerHTML = busesList.map(b => {
                 const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(b.qr_code)}`;
-                const isFull = Boolean(b.is_full);
-                const countBadge = isFull
-                    ? `<span class="badge" style="background:#fee2e2; color:#b91c1c; font-weight:800;">🔴 ${b.total_boarded_today}/${b.capacity} FULL</span><div style="font-size:11px; color:#64748b; margin-top:2px;">(🌅 ${b.morning_boarded || 0} &bull; 🌆 ${b.return_boarded || 0})</div>`
-                    : `<span class="badge" style="background:#e0f2fe; color:#0369a1; font-weight:700;">🟢 ${b.total_boarded_today || 0}/${b.capacity} boarded</span><div style="font-size:11px; color:#64748b; margin-top:2px;">(🌅 ${b.morning_boarded || 0} &bull; 🌆 ${b.return_boarded || 0})</div>`;
+                const cap = b.capacity || 50;
+                const mCount = b.morning_boarded || 0;
+                const rCount = b.return_boarded || 0;
+                const countBadge = `<div style="font-size:12px; font-weight:700; color:#1e293b; white-space:nowrap;">🌅 ${mCount}/${cap}${mCount >= cap ? ' <strong style="color:#dc2626;">FULL</strong>' : ''} &bull; 🌆 ${rCount}/${cap}${rCount >= cap ? ' <strong style="color:#dc2626;">FULL</strong>' : ''}</div>`;
 
                 return `
             <tr>
