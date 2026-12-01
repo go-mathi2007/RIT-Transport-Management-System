@@ -807,10 +807,20 @@ function setRegEmailInlineFeedback(message, type) {
     }
 }
 
+let lastOtpEmailSent = "";
+
 function validateRegEmailInline(showErrorIfEmpty = false) {
     const emailEl = document.getElementById("regEmail");
     if (!emailEl) return true;
     const val = emailEl.value.trim();
+    if (lastOtpEmailSent && val.toLowerCase() !== lastOtpEmailSent) {
+        const btn = document.getElementById("btnSendRegOtp");
+        if (btn && btn.disabled) {
+            if (regOtpCooldownTimer) { clearInterval(regOtpCooldownTimer); regOtpCooldownTimer = null; }
+            btn.disabled = false;
+            btn.textContent = "Send OTP";
+        }
+    }
     if (!val) {
         if (showErrorIfEmpty) {
             setRegEmailInlineFeedback("Please enter a valid email address.", "error");
@@ -856,6 +866,7 @@ async function handleSendRegOtp() {
         });
         const data = await res.json();
         if (data.success) {
+            lastOtpEmailSent = email;
             const isPending = data.verification_status === "PENDING";
             showAlert(data.message || ("Verification code sent to " + email + ". Please check your inbox."), isPending ? "info" : "success");
             setRegEmailInlineFeedback(isPending ? "Verification pending: code sent to your email." : "Verification code sent to your email.", isPending ? "info" : "success");
@@ -881,7 +892,7 @@ async function handleSendRegOtp() {
                 }
             }, 1000);
         } else {
-            const errMsg = data.message || "This email address could not be verified. Please check and enter a valid email address.";
+            const errMsg = data.message || "Email ID not found. Please enter a valid email ID.";
             setRegEmailInlineFeedback(errMsg, "error");
             showAlert(errMsg);
             btn.disabled = false;

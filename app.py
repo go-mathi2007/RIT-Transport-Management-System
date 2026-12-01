@@ -467,51 +467,60 @@ def get_connection():
         return connection
 
 
-def get_bus_boarded_count(bus_id=None, travel_date=None, service_type=None):
+def get_bus_boarded_count(bus_id=None, travel_date=None, service_type=None, conn=None):
     """
     Centralized calculation of valid passenger boarding counts.
     Strictly joins with 'users' table so deleted/test accounts are never counted.
     - bus_id: specific bus ID (or None for fleet-wide total)
     - travel_date: e.g. '14-11-2026' (defaults to today's Asia/Kolkata date)
     - service_type: 'MORNING' or 'RETURN' (or None / 'ALL' for combined)
+    - conn: optional existing DB connection (reused without closing when provided)
     """
     if not travel_date:
         travel_date = get_today_date_str()
-    conn = get_connection()
-    query = """
-        SELECT COUNT(qa.id) as c
-        FROM qr_attendance qa
-        JOIN users u ON qa.user_id = u.id
-        WHERE qa.travel_date = ?
-          AND (qa.status = 'BOARDED' OR qa.status IS NULL)
-    """
-    params = [travel_date]
-    if bus_id:
-        query += " AND qa.bus_id = ?"
-        params.append(bus_id)
-    if service_type and str(service_type).strip().upper() not in ["ALL", ""]:
-        st = str(service_type).strip().upper()
-        if st in ("RETURN", "EVENING"):
-            query += " AND COALESCE(UPPER(qa.service_type), 'MORNING') IN ('RETURN', 'EVENING')"
-        else:
-            query += " AND COALESCE(UPPER(qa.service_type), 'MORNING') = ?"
-            params.append(st)
-    count = conn.execute(query, params).fetchone()["c"]
-    conn.close()
-    return count
+    owns_conn = conn is None
+    if owns_conn:
+        conn = get_connection()
+    try:
+        query = """
+            SELECT COUNT(qa.id) as c
+            FROM qr_attendance qa
+            JOIN users u ON qa.user_id = u.id
+            WHERE qa.travel_date = ?
+              AND (qa.status = 'BOARDED' OR qa.status IS NULL)
+        """
+        params = [travel_date]
+        if bus_id:
+            query += " AND qa.bus_id = ?"
+            params.append(bus_id)
+        if service_type and str(service_type).strip().upper() not in ["ALL", ""]:
+            st = str(service_type).strip().upper()
+            if st in ("RETURN", "EVENING"):
+                query += " AND COALESCE(UPPER(qa.service_type), 'MORNING') IN ('RETURN', 'EVENING')"
+            else:
+                query += " AND COALESCE(UPPER(qa.service_type), 'MORNING') = ?"
+                params.append(st)
+        count = conn.execute(query, params).fetchone()["c"]
+        return count
+    finally:
+        if owns_conn:
+            conn.close()
 
 
-def get_bus_visitor_count(bus_id=None, travel_date=None, service_type=None, visitor_type=None):
+def get_bus_visitor_count(bus_id=None, travel_date=None, service_type=None, visitor_type=None, conn=None):
     """
     Counts valid visitor boardings on a specific bus or fleet-wide.
     - bus_id: specific bus ID (or None for fleet-wide total)
     - travel_date: e.g. '28-11-2026' (defaults to today's Asia/Kolkata date)
     - service_type: 'MORNING' or 'RETURN' (or None / 'ALL' for combined)
     - visitor_type: 'parent' or 'student' (or None for all visitors)
+    - conn: optional existing DB connection (reused without closing when provided)
     """
     if not travel_date:
         travel_date = get_today_date_str()
-    conn = get_connection()
+    owns_conn = conn is None
+    if owns_conn:
+        conn = get_connection()
     try:
         query = "SELECT COUNT(id) as c FROM visitor_attendance WHERE travel_date = ? AND status = 'BOARDED'"
         params = [travel_date]
@@ -533,10 +542,11 @@ def get_bus_visitor_count(bus_id=None, travel_date=None, service_type=None, visi
     except Exception:
         return 0
     finally:
-        conn.close()
+        if owns_conn:
+            conn.close()
 
 
-def get_bus_seat_capacity_and_occupancy(bus_id, travel_date=None, service_type=None):
+def get_bus_seat_capacity_and_occupancy(bus_id, travel_date=None, service_type=None, conn=None):
     """
     Consistent capacity and seat availability calculation:
     Available Seats = Bus Capacity - Registered Active Passenger Occupancy - Active Visitor Occupancy
@@ -546,36 +556,41 @@ def get_bus_seat_capacity_and_occupancy(bus_id, travel_date=None, service_type=N
         travel_date = get_today_date_str()
     if not service_type or str(service_type).strip().upper() in ["", "CURRENT"]:
         service_type = get_current_service_type()
-    conn = get_connection()
-    bus = conn.execute("SELECT id, bus_number, route_name, COALESCE(capacity, 50) as capacity FROM buses WHERE id = ?", (bus_id,)).fetchone()
-    conn.close()
-    if not bus:
-        return None
+    owns_conn = conn is None
+    if owns_conn:
+        conn = get_connection()
+    try:
+        bus = conn.execute("SELECT id, bus_number, route_name, COALESCE(capacity, 50) as capacity FROM buses WHERE id = ?", (bus_id,)).fetchone()
+        if not bus:
+            return None
 
-    capacity = bus["capacity"]
-    registered_occ = get_bus_boarded_count(bus_id, travel_date, service_type)
-    parent_visitors = get_bus_visitor_count(bus_id, travel_date, service_type, "parent")
-    student_visitors = get_bus_visitor_count(bus_id, travel_date, service_type, "student")
-    total_visitors = parent_visitors + student_visitors
-    total_occupancy = registered_occ + total_visitors
-    available_seats = max(0, capacity - total_occupancy)
+        capacity = bus["capacity"]
+        registered_occ = get_bus_boarded_count(bus_id, travel_date, service_type, conn=conn)
+        parent_visitors = get_bus_visitor_count(bus_id, travel_date, service_type, "parent", conn=conn)
+        student_visitors = get_bus_visitor_count(bus_id, travel_date, service_type, "student", conn=conn)
+        total_visitors = parent_visitors + student_visitors
+        total_occupancy = registered_occ + total_visitors
+        available_seats = max(0, capacity - total_occupancy)
 
-    return {
-        "bus_id": bus["id"],
-        "bus_number": bus["bus_number"],
-        "route_name": bus["route_name"],
-        "capacity": capacity,
-        "registered_occupancy": registered_occ,
-        "parent_visitors": parent_visitors,
-        "student_visitors": student_visitors,
-        "total_visitors": total_visitors,
-        "total_occupancy": total_occupancy,
-        "available_seats": available_seats,
-        "is_full": available_seats <= 0
-    }
+        return {
+            "bus_id": bus["id"],
+            "bus_number": bus["bus_number"],
+            "route_name": bus["route_name"],
+            "capacity": capacity,
+            "registered_occupancy": registered_occ,
+            "parent_visitors": parent_visitors,
+            "student_visitors": student_visitors,
+            "total_visitors": total_visitors,
+            "total_occupancy": total_occupancy,
+            "available_seats": available_seats,
+            "is_full": available_seats <= 0
+        }
+    finally:
+        if owns_conn:
+            conn.close()
 
 
-def get_authoritative_boarding_counts(bus_id=None, travel_date=None):
+def get_authoritative_boarding_counts(bus_id=None, travel_date=None, conn=None):
     """
     Authoritative calculation of separate Morning and Evening/Return boarding counts.
     Strictly isolates trips so evening return scans NEVER increment morning counts, and
@@ -583,16 +598,17 @@ def get_authoritative_boarding_counts(bus_id=None, travel_date=None):
     Both student/faculty and visitor scans are included for their respective services.
     - bus_id: specific bus ID (or None for fleet-wide total)
     - travel_date: e.g. '28-11-2026' (defaults to today's Asia/Kolkata date)
+    - conn: optional existing DB connection (reused without closing when provided)
     """
     if not travel_date:
         travel_date = get_today_date_str()
 
-    morning_reg = get_bus_boarded_count(bus_id, travel_date, "MORNING")
-    morning_vis = get_bus_visitor_count(bus_id, travel_date, "MORNING")
+    morning_reg = get_bus_boarded_count(bus_id, travel_date, "MORNING", conn=conn)
+    morning_vis = get_bus_visitor_count(bus_id, travel_date, "MORNING", conn=conn)
     morning_total = morning_reg + morning_vis
 
-    return_reg = get_bus_boarded_count(bus_id, travel_date, "RETURN")
-    return_vis = get_bus_visitor_count(bus_id, travel_date, "RETURN")
+    return_reg = get_bus_boarded_count(bus_id, travel_date, "RETURN", conn=conn)
+    return_vis = get_bus_visitor_count(bus_id, travel_date, "RETURN", conn=conn)
     return_total = return_reg + return_vis
 
     return {
@@ -604,6 +620,106 @@ def get_authoritative_boarding_counts(bus_id=None, travel_date=None):
         "return_registered": return_reg,
         "return_visitors": return_vis
     }
+
+
+_CAPACITY_LOCKS = {}
+_CAPACITY_LOCKS_GUARD = threading.Lock()
+
+
+def _get_capacity_lock(bus_id, travel_date, service_type):
+    """Returns a re-entrant per-(bus_id, travel_date, service_type) lock for in-process serialization."""
+    svc = "RETURN" if str(service_type or "").strip().upper() in ("RETURN", "EVENING") else "MORNING"
+    key = (int(bus_id), str(travel_date), svc)
+    with _CAPACITY_LOCKS_GUARD:
+        lock = _CAPACITY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _CAPACITY_LOCKS[key] = lock
+        return lock
+
+
+def _begin_capacity_transaction(conn):
+    """
+    Starts an atomic write transaction compatible with both local SQLite and Turso/libSQL.
+    - TursoConnection supports explicit BEGIN via conn.begin() (retaining the session baton).
+    - Local sqlite3 uses BEGIN IMMEDIATE to acquire the write lock up front.
+    """
+    if _USE_TURSO and hasattr(conn, "begin"):
+        conn.begin()
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+
+
+def _is_transient_tx_error(exc):
+    """Detects transient SQLite/Turso lock, busy, or transaction conflict errors safe to retry."""
+    msg = str(exc).lower()
+    if isinstance(exc, sqlite3.OperationalError):
+        return any(tok in msg for tok in ("locked", "busy", "conflict"))
+    if isinstance(exc, RuntimeError):
+        return any(tok in msg for tok in ("locked", "busy", "conflict", "baton"))
+    return False
+
+
+def _run_atomic_capacity_tx(bus_id, travel_date, service_type, tx_fn, max_retries=5):
+    """
+    Executes tx_fn(conn) inside a serialized, atomic transaction with safe retry on transient
+    lock/conflict errors. tx_fn(conn) must return ('COMMIT', payload) or ('ROLLBACK', payload).
+    """
+    lock = _get_capacity_lock(bus_id, travel_date, service_type)
+    with lock:
+        last_err = None
+        for attempt in range(max_retries):
+            conn = get_connection()
+            try:
+                _begin_capacity_transaction(conn)
+                action, payload = tx_fn(conn)
+                if action == "COMMIT":
+                    conn.commit()
+                else:
+                    conn.rollback()
+                return payload
+            except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                if _is_transient_tx_error(exc) and attempt < max_retries - 1:
+                    last_err = exc
+                    time.sleep(0.02 * (attempt + 1) + (secrets.randbelow(20) / 1000.0))
+                    continue
+                raise
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        raise last_err
+
+
+def _atomic_capacity_guard_sql(service_type):
+    """
+    Returns (where_clause_sql, params_tuple_fn) enforcing that registered + visitor occupancy
+    for the target (bus_id, travel_date, service_type) is strictly less than bus capacity.
+    """
+    svc = "RETURN" if str(service_type or "").strip().upper() in ("RETURN", "EVENING") else "MORNING"
+    if svc == "RETURN":
+        qa_cond = "COALESCE(UPPER(qa.service_type), 'MORNING') IN ('RETURN', 'EVENING')"
+        va_cond = "COALESCE(UPPER(va.service_type), 'MORNING') IN ('RETURN', 'EVENING')"
+    else:
+        qa_cond = "COALESCE(UPPER(qa.service_type), 'MORNING') = 'MORNING'"
+        va_cond = "COALESCE(UPPER(va.service_type), 'MORNING') = 'MORNING'"
+    sql = f"""(
+        (SELECT COUNT(qa.id) FROM qr_attendance qa JOIN users u ON qa.user_id = u.id
+         WHERE qa.travel_date = ? AND qa.bus_id = ?
+           AND (qa.status = 'BOARDED' OR qa.status IS NULL)
+           AND {qa_cond})
+        +
+        (SELECT COUNT(va.id) FROM visitor_attendance va
+         WHERE va.travel_date = ? AND va.bus_id = ?
+           AND va.status = 'BOARDED'
+           AND {va_cond})
+    ) < (SELECT COALESCE(capacity, 50) FROM buses WHERE id = ?)"""
+    return sql
 
 
 def trigger_bus_full_attendance_notification(bus_id, bus_number, service_type, travel_date, active_occupancy, capacity):
@@ -3636,8 +3752,13 @@ def incharge_all_bus_status():
             "delay_status": delay_status,
             "capacity": cap,
             "total_boarded_today": boarded_today,
+            "active_service_boarded": active_service_boarded,
             "morning_boarded": morning_boarded,
             "return_boarded": return_boarded,
+            "morning_full": morning_boarded >= cap,
+            "return_full": return_boarded >= cap,
+            "morning_capacity_status": "FULL" if morning_boarded >= cap else "SEATS AVAILABLE",
+            "return_capacity_status": "FULL" if return_boarded >= cap else "SEATS AVAILABLE",
             "capacity_status": cap_status,
             "is_full": is_full,
             "scheduled_arrival_time": scheduled_str,
@@ -3904,37 +4025,85 @@ def driver_scan_qr():
     service_type = (data.get("service_type") or get_current_service_type()).strip().upper()
     if service_type not in ["MORNING", "RETURN"]:
         service_type = "RETURN" if service_type == "EVENING" else "MORNING"
-
-    # Duplicate scan prevention for this specific trip/service
-    existing_scan = conn.execute("""
-        SELECT id, boarding_time FROM qr_attendance
-        WHERE user_id = ? AND travel_date = ? AND UPPER(service_type) = ?
-    """, (passenger["id"], today_str, service_type)).fetchone()
-
-    if existing_scan:
-        conn.close()
-        return jsonify({
-            "success": False,
-            "message": f"Duplicate scan: {passenger['name']} ({passenger['register_number']}) has already boarded for {service_type.capitalize()} service today at {existing_scan['boarding_time']}."
-        }), 409
-
-    # Record attendance safely
-    cursor = conn.cursor()
-    cursor.execute("""
-        INSERT INTO qr_attendance (user_id, bus_id, boarding_point_id, boarding_time, travel_date, scanned_by_driver_id, status, service_type)
-        VALUES (?, ?, ?, ?, ?, ?, 'BOARDED', ?)
-    """, (passenger["id"], driver_bus_id, passenger["boarding_point_id"], now_time, today_str, driver_id, service_type))
-    conn.commit()
-
-    # Recalculate occupancy using authoritative counts
-    auth_counts = get_authoritative_boarding_counts(driver_bus_id, today_str)
-    capacity = bus["capacity"]
-    active_occupancy = auth_counts["morning_boarded"] if service_type == "MORNING" else auth_counts["return_boarded"]
-    is_full = active_occupancy >= capacity
-
     conn.close()
 
-    # Trigger single Bus Full alert if full (deduplicated per bus/date/service)
+    def _driver_tx(tx_conn):
+        # Re-read authoritative bus capacity inside the atomic transaction
+        tx_bus = tx_conn.execute(
+            "SELECT COALESCE(capacity, 50) as capacity FROM buses WHERE id = ?",
+            (driver_bus_id,)
+        ).fetchone()
+        cap = tx_bus["capacity"] if tx_bus else bus["capacity"]
+
+        # Duplicate scan prevention for this specific trip/service
+        existing_scan = tx_conn.execute("""
+            SELECT id, boarding_time FROM qr_attendance
+            WHERE user_id = ? AND travel_date = ? AND UPPER(service_type) = ?
+        """, (passenger["id"], today_str, service_type)).fetchone()
+
+        if existing_scan:
+            return "ROLLBACK", {
+                "status": 409,
+                "body": {
+                    "success": False,
+                    "message": f"Duplicate scan: {passenger['name']} ({passenger['register_number']}) has already boarded for {service_type.capitalize()} service today at {existing_scan['boarding_time']}."
+                }
+            }
+
+        # Authoritative occupancy check inside the protected transaction
+        auth_counts_before = get_authoritative_boarding_counts(driver_bus_id, today_str, conn=tx_conn)
+        current_service_boarded = auth_counts_before["morning_boarded"] if service_type == "MORNING" else auth_counts_before["return_boarded"]
+        if current_service_boarded >= cap:
+            return "ROLLBACK", {
+                "status": 400,
+                "body": {
+                    "success": False,
+                    "message": f"Bus {bus['bus_number']} is FULL ({current_service_boarded}/{cap} boarded for {service_type.capitalize()} service). Boarding not permitted."
+                }
+            }
+
+        # Atomic conditional insert guarded by live occupancy < capacity
+        guard_sql = _atomic_capacity_guard_sql(service_type)
+        cursor = tx_conn.cursor()
+        cursor.execute(f"""
+            INSERT INTO qr_attendance (user_id, bus_id, boarding_point_id, boarding_time, travel_date, scanned_by_driver_id, status, service_type)
+            SELECT ?, ?, ?, ?, ?, ?, 'BOARDED', ?
+            WHERE {guard_sql}
+        """, (
+            passenger["id"], driver_bus_id, passenger["boarding_point_id"], now_time, today_str, driver_id, service_type,
+            today_str, driver_bus_id, today_str, driver_bus_id, driver_bus_id
+        ))
+        if getattr(cursor, "rowcount", 0) == 0:
+            auth_full = get_authoritative_boarding_counts(driver_bus_id, today_str, conn=tx_conn)
+            occ_full = auth_full["morning_boarded"] if service_type == "MORNING" else auth_full["return_boarded"]
+            return "ROLLBACK", {
+                "status": 400,
+                "body": {
+                    "success": False,
+                    "message": f"Bus {bus['bus_number']} is FULL ({occ_full}/{cap} boarded for {service_type.capitalize()} service). Boarding not permitted."
+                }
+            }
+
+        auth_counts = get_authoritative_boarding_counts(driver_bus_id, today_str, conn=tx_conn)
+        active_occupancy = auth_counts["morning_boarded"] if service_type == "MORNING" else auth_counts["return_boarded"]
+        return "COMMIT", {
+            "status": 200,
+            "capacity": cap,
+            "auth_counts": auth_counts,
+            "active_occupancy": active_occupancy,
+            "is_full": active_occupancy >= cap
+        }
+
+    tx_res = _run_atomic_capacity_tx(driver_bus_id, today_str, service_type, _driver_tx)
+    if tx_res["status"] != 200:
+        return jsonify(tx_res["body"]), tx_res["status"]
+
+    capacity = tx_res["capacity"]
+    auth_counts = tx_res["auth_counts"]
+    active_occupancy = tx_res["active_occupancy"]
+    is_full = tx_res["is_full"]
+
+    # Trigger single Bus Full alert only after commit (deduplicated per bus/date/service)
     if is_full:
         trigger_bus_full_attendance_notification(
             bus_id=driver_bus_id,
@@ -4119,100 +4288,142 @@ def passenger_scan_bus_qr():
         service_type = service_arg
     else:
         service_type = get_current_service_type()
-
-    # 4. Feature 5: Controlled Scan-Again Attendance & Bus Switching
-    existing_scan = conn.execute("""
-        SELECT id, boarding_time, service_type, bus_id
-        FROM qr_attendance
-        WHERE user_id = ? AND travel_date = ? AND UPPER(service_type) = ?
-    """, (user_id, today_str, service_type)).fetchone()
-
-    if existing_scan:
-        existing_bus = conn.execute("SELECT bus_number, route_name FROM buses WHERE id = ?", (existing_scan["bus_id"],)).fetchone()
-        existing_bus_num = existing_bus["bus_number"] if existing_bus else f"Bus #{existing_scan['bus_id']}"
-
-        # Case A: Scanned the SAME bus again -> Cancel attendance & archive to log
-        if existing_scan["bus_id"] == bus["id"]:
-            cancelled_at = get_kolkata_str()
-            cursor = conn.cursor()
-            cursor.execute("""
-                INSERT INTO attendance_cancellation_logs (
-                    attendance_id, user_id, bus_id, service_type, travel_date,
-                    boarding_time, cancelled_at, reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CANCELLED_BY_USER_SCAN_AGAIN')
-            """, (
-                existing_scan["id"], user_id, bus["id"], service_type,
-                today_str, existing_scan["boarding_time"], cancelled_at
-            ))
-            cursor.execute("DELETE FROM qr_attendance WHERE id = ?", (existing_scan["id"],))
-            conn.commit()
-
-            # Recalculate occupancy
-            auth_counts = get_authoritative_boarding_counts(bus["id"], today_str)
-            new_service_boarded = auth_counts["morning_boarded"] if service_type == "MORNING" else auth_counts["return_boarded"]
-            conn.close()
-
-            return jsonify({
-                "success": True,
-                "action": "CANCELLED",
-                "cancelled": True,
-                "message": f"Boarding attendance on Bus {bus['bus_number']} ({service_type.capitalize()} Service) has been successfully cancelled. You can now board and scan a different bus if needed.",
-                "bus_number": bus["bus_number"],
-                "service_type": service_type,
-                "current_boarded": new_service_boarded,
-                "morning_boarded": auth_counts["morning_boarded"],
-                "return_boarded": auth_counts["return_boarded"],
-                "total_boarded_today": auth_counts["total_boarded"]
-            })
-
-        # Case B: Scanned a DIFFERENT bus while current attendance is active -> Reject with 409
-        conn.close()
-        return jsonify({
-            "success": False,
-            "action": "SWITCH_REJECTED",
-            "conflict": True,
-            "current_bus": existing_bus_num,
-            "message": f"You are currently marked present on Bus {existing_bus_num} for {service_type.capitalize()} service. To switch buses, please scan Bus {existing_bus_num} again to cancel your current boarding first."
-        }), 409
-
-    # 5. Enforce bus capacity limit
-    capacity = bus["capacity"]
-    auth_counts_before = get_authoritative_boarding_counts(bus["id"], today_str)
-    current_boarded = auth_counts_before["morning_boarded"] if service_type == "MORNING" else auth_counts_before["return_boarded"]
-    if current_boarded >= capacity:
-        conn.close()
-        return jsonify({
-            "success": False,
-            "message": f"Bus {bus['bus_number']} is FULL ({current_boarded}/{capacity} boarded for {service_type.capitalize()} service). Boarding not permitted."
-        }), 400
-
-    # 6. Record attendance safely
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            INSERT INTO qr_attendance (user_id, bus_id, boarding_point_id, boarding_time, travel_date, scanned_by_driver_id, status, service_type)
-            VALUES (?, ?, ?, ?, ?, NULL, 'BOARDED', ?)
-        """, (user_id, bus["id"], user["boarding_point_id"], now_time, today_str, service_type))
-        conn.commit()
-    except sqlite3.IntegrityError:
-        conn.close()
-        return jsonify({
-            "success": False,
-            "message": f"You have already marked your {service_type.capitalize()} boarding attendance today."
-        }), 409
-    except Exception as e:
-        conn.rollback()
-        conn.close()
-        return jsonify({"success": False, "message": f"Failed to record attendance: {str(e)}"}), 500
-
-    # Recalculate occupancy
-    auth_counts = get_authoritative_boarding_counts(bus["id"], today_str)
-    new_service_boarded = auth_counts["morning_boarded"] if service_type == "MORNING" else auth_counts["return_boarded"]
-    total_boarded_today = auth_counts["total_boarded"]
-    is_full = new_service_boarded >= capacity
     conn.close()
 
-    # Trigger single Bus Full alert if capacity reached
+    def _passenger_tx(tx_conn):
+        tx_bus = tx_conn.execute(
+            "SELECT COALESCE(capacity, 50) as capacity FROM buses WHERE id = ?",
+            (bus["id"],)
+        ).fetchone()
+        cap = tx_bus["capacity"] if tx_bus else bus["capacity"]
+
+        # 4. Feature 5: Controlled Scan-Again Attendance & Bus Switching
+        existing_scan = tx_conn.execute("""
+            SELECT id, boarding_time, service_type, bus_id
+            FROM qr_attendance
+            WHERE user_id = ? AND travel_date = ? AND UPPER(service_type) = ?
+        """, (user_id, today_str, service_type)).fetchone()
+
+        if existing_scan:
+            existing_bus = tx_conn.execute("SELECT bus_number, route_name FROM buses WHERE id = ?", (existing_scan["bus_id"],)).fetchone()
+            existing_bus_num = existing_bus["bus_number"] if existing_bus else f"Bus #{existing_scan['bus_id']}"
+
+            # Case A: Scanned the SAME bus again -> Cancel attendance & archive to log
+            if existing_scan["bus_id"] == bus["id"]:
+                cancelled_at = get_kolkata_str()
+                cursor = tx_conn.cursor()
+                cursor.execute("""
+                    INSERT INTO attendance_cancellation_logs (
+                        attendance_id, user_id, bus_id, service_type, travel_date,
+                        boarding_time, cancelled_at, reason
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CANCELLED_BY_USER_SCAN_AGAIN')
+                """, (
+                    existing_scan["id"], user_id, bus["id"], service_type,
+                    today_str, existing_scan["boarding_time"], cancelled_at
+                ))
+                cursor.execute("DELETE FROM qr_attendance WHERE id = ?", (existing_scan["id"],))
+                auth_counts = get_authoritative_boarding_counts(bus["id"], today_str, conn=tx_conn)
+                new_service_boarded = auth_counts["morning_boarded"] if service_type == "MORNING" else auth_counts["return_boarded"]
+                return "COMMIT", {
+                    "status": 200,
+                    "cancelled": True,
+                    "body": {
+                        "success": True,
+                        "action": "CANCELLED",
+                        "cancelled": True,
+                        "message": f"Boarding attendance on Bus {bus['bus_number']} ({service_type.capitalize()} Service) has been successfully cancelled. You can now board and scan a different bus if needed.",
+                        "bus_number": bus["bus_number"],
+                        "service_type": service_type,
+                        "current_boarded": new_service_boarded,
+                        "morning_boarded": auth_counts["morning_boarded"],
+                        "return_boarded": auth_counts["return_boarded"],
+                        "total_boarded_today": auth_counts["total_boarded"]
+                    }
+                }
+
+            # Case B: Scanned a DIFFERENT bus while current attendance is active -> Reject with 409
+            return "ROLLBACK", {
+                "status": 409,
+                "body": {
+                    "success": False,
+                    "action": "SWITCH_REJECTED",
+                    "conflict": True,
+                    "current_bus": existing_bus_num,
+                    "message": f"You are currently marked present on Bus {existing_bus_num} for {service_type.capitalize()} service. To switch buses, please scan Bus {existing_bus_num} again to cancel your current boarding first."
+                }
+            }
+
+        # 5. Enforce bus capacity limit inside the protected transaction
+        auth_counts_before = get_authoritative_boarding_counts(bus["id"], today_str, conn=tx_conn)
+        current_boarded = auth_counts_before["morning_boarded"] if service_type == "MORNING" else auth_counts_before["return_boarded"]
+        if current_boarded >= cap:
+            return "ROLLBACK", {
+                "status": 400,
+                "body": {
+                    "success": False,
+                    "message": f"Bus {bus['bus_number']} is FULL ({current_boarded}/{cap} boarded for {service_type.capitalize()} service). Boarding not permitted."
+                }
+            }
+
+        # 6. Atomic conditional insert guarded by live occupancy < capacity
+        guard_sql = _atomic_capacity_guard_sql(service_type)
+        try:
+            cursor = tx_conn.cursor()
+            cursor.execute(f"""
+                INSERT INTO qr_attendance (user_id, bus_id, boarding_point_id, boarding_time, travel_date, scanned_by_driver_id, status, service_type)
+                SELECT ?, ?, ?, ?, ?, NULL, 'BOARDED', ?
+                WHERE {guard_sql}
+            """, (
+                user_id, bus["id"], user["boarding_point_id"], now_time, today_str, service_type,
+                today_str, bus["id"], today_str, bus["id"], bus["id"]
+            ))
+        except sqlite3.IntegrityError:
+            return "ROLLBACK", {
+                "status": 409,
+                "body": {
+                    "success": False,
+                    "message": f"You have already marked your {service_type.capitalize()} boarding attendance today."
+                }
+            }
+
+        if getattr(cursor, "rowcount", 0) == 0:
+            auth_full = get_authoritative_boarding_counts(bus["id"], today_str, conn=tx_conn)
+            occ_full = auth_full["morning_boarded"] if service_type == "MORNING" else auth_full["return_boarded"]
+            return "ROLLBACK", {
+                "status": 400,
+                "body": {
+                    "success": False,
+                    "message": f"Bus {bus['bus_number']} is FULL ({occ_full}/{cap} boarded for {service_type.capitalize()} service). Boarding not permitted."
+                }
+            }
+
+        auth_counts = get_authoritative_boarding_counts(bus["id"], today_str, conn=tx_conn)
+        new_service_boarded = auth_counts["morning_boarded"] if service_type == "MORNING" else auth_counts["return_boarded"]
+        return "COMMIT", {
+            "status": 200,
+            "cancelled": False,
+            "capacity": cap,
+            "auth_counts": auth_counts,
+            "new_service_boarded": new_service_boarded,
+            "total_boarded_today": auth_counts["total_boarded"],
+            "is_full": new_service_boarded >= cap
+        }
+
+    try:
+        tx_res = _run_atomic_capacity_tx(bus["id"], today_str, service_type, _passenger_tx)
+    except Exception as e:
+        return jsonify({"success": False, "message": f"Failed to record attendance: {str(e)}"}), 500
+
+    if tx_res["status"] != 200 or tx_res.get("cancelled"):
+        return jsonify(tx_res["body"]), tx_res["status"]
+
+    capacity = tx_res["capacity"]
+    auth_counts = tx_res["auth_counts"]
+    new_service_boarded = tx_res["new_service_boarded"]
+    total_boarded_today = tx_res["total_boarded_today"]
+    is_full = tx_res["is_full"]
+
+    # Trigger single Bus Full alert only after commit if capacity reached
     if is_full:
         trigger_bus_full_attendance_notification(
             bus_id=bus["id"],
@@ -4436,6 +4647,8 @@ def get_attendance_reports():
         "total_evening_today": total_evening_today,
         "morning_boarded": total_morning_today,
         "return_boarded": total_evening_today,
+        "morning_full": (total_morning_today >= bus_capacity) if target_bus_id else False,
+        "return_full": (total_evening_today >= bus_capacity) if target_bus_id else False,
         "morning_registered": auth_counts["morning_registered"],
         "morning_visitors": auth_counts["morning_visitors"],
         "return_registered": auth_counts["return_registered"],
@@ -4511,6 +4724,10 @@ def buses_seat_availability():
             "active_service_boarded": active_service_boarded,
             "morning_boarded": morning_boarded,
             "return_boarded": return_boarded,
+            "morning_full": morning_boarded >= cap,
+            "return_full": return_boarded >= cap,
+            "morning_capacity_status": "FULL" if morning_boarded >= cap else "SEATS AVAILABLE",
+            "return_capacity_status": "FULL" if return_boarded >= cap else "SEATS AVAILABLE",
             "registered_boarded": registered_occ,
             "total_visitors": total_vis,
             "parent_visitors": parent_vis,
@@ -5330,7 +5547,7 @@ def verify_institutional_mailbox(email: str) -> tuple:
                     )
                 ):
                     app.logger.info("Kickbox verified nonexistent or disposable mailbox: rejecting registration")
-                    return "INVALID", "This email address could not be verified. Please check and enter a valid email address."
+                    return "INVALID", "Email ID not found. Please enter a valid email ID."
 
                 if data.get("success") is True and data.get("result") == "deliverable":
                     return "VALID", "Mailbox exists and verified."
@@ -5367,7 +5584,7 @@ def verify_institutional_mailbox(email: str) -> tuple:
                 if code == 250:
                     return "VALID", "Mailbox exists and verified."
                 if 550 <= code < 560:
-                    return "INVALID", "This email address could not be verified. Please check and enter a valid email address."
+                    return "INVALID", "Email ID not found. Please enter a valid email ID."
                 if 400 <= code < 500:
                     return "INDETERMINATE", "Email verification is pending. Please check your inbox or try again shortly."
             finally:
@@ -5493,7 +5710,16 @@ def auth_register_send_otp():
             "message": "An account with this email address already exists. Please sign in or use forgot password."
         }), 409
 
-    # Enforce 60-second cooldown
+    # Validate mailbox existence BEFORE cooldown check, OTP generation, or email dispatch
+    v_status, v_msg = verify_institutional_mailbox(email)
+    if v_status == "INVALID":
+        conn.close()
+        return jsonify({
+            "success": False,
+            "message": v_msg or "Email ID not found. Please enter a valid email ID."
+        }), 400
+
+    # Enforce 60-second cooldown for valid / pending institutional emails
     one_min_ago = (get_kolkata_now() - timedelta(seconds=60)).strftime("%d-%m-%Y %I:%M:%S %p")
     recent = conn.execute("""
         SELECT id FROM registration_otps
@@ -5502,15 +5728,6 @@ def auth_register_send_otp():
     if recent:
         conn.close()
         return jsonify({"success": False, "message": "Please wait at least 60 seconds before requesting a new OTP."}), 429
-
-    # Validate mailbox existence BEFORE sending any OTP or notification
-    v_status, v_msg = verify_institutional_mailbox(email)
-    if v_status == "INVALID":
-        conn.close()
-        return jsonify({
-            "success": False,
-            "message": v_msg or "This email address could not be verified. Please check and enter a valid email address."
-        }), 400
 
     # Generate cryptographically secure 6-digit OTP
     otp = f"{secrets.randbelow(900000) + 100000}"
@@ -5544,7 +5761,7 @@ def auth_register_send_otp():
             # Gmail API synchronously rejected the request citing the recipient address
             return jsonify({
                 "success": False,
-                "message": "This email address could not be verified. Please check and enter a valid email address."
+                "message": "Email ID not found. Please enter a valid email ID."
             }), 400
         # All other send failures (network, rate limit, 400 MIME error, 5xx) → generic message
         return jsonify({
@@ -9271,42 +9488,72 @@ def visitor_scan_bus_qr():
     service_type = (data.get("service_type") or get_current_service_type()).strip().upper()
     if service_type not in ["MORNING", "RETURN"]:
         service_type = "RETURN" if service_type == "EVENING" else "MORNING"
-
-    # Enforce Seat Availability
-    stats = get_bus_seat_capacity_and_occupancy(bus["id"], today_str, service_type)
-    if not stats or stats["available_seats"] <= 0:
-        conn.close()
-        return jsonify({
-            "success": False,
-            "message": f"Bus {bus['bus_number']} ({bus['route_name']}) is FULL ({stats['total_occupancy']}/{stats['capacity']} occupied). No seats available for visitor boarding."
-        }), 400
-
-    # Prevent Duplicate Active Visitor Boarding on same bus and service
-    existing = conn.execute("""
-        SELECT id FROM visitor_attendance
-        WHERE bus_id = ? AND travel_date = ? AND UPPER(service_type) = ?
-          AND lower(trim(visitor_name)) = lower(trim(?))
-          AND status = 'BOARDED'
-    """, (bus["id"], today_str, service_type, visitor_name)).fetchone()
-
-    if existing:
-        conn.close()
-        return jsonify({
-            "success": False,
-            "message": f"Boarding attendance for {visitor_name} is already confirmed on Bus {bus['bus_number']} ({service_type.capitalize()} Service) today."
-        }), 409
-
-    # Insert visitor boarding attendance
-    cursor = conn.cursor()
-    cursor.execute("""
-        INSERT INTO visitor_attendance (bus_id, visitor_name, visitor_type, category, boarding_time, travel_date, service_type, status, device_token)
-        VALUES (?, ?, ?, 'visitor', ?, ?, ?, 'BOARDED', ?)
-    """, (bus["id"], visitor_name, visitor_type, now_time, today_str, service_type, device_token))
-    conn.commit()
     conn.close()
 
-    updated_stats = get_bus_seat_capacity_and_occupancy(bus["id"], today_str, service_type)
-    auth_counts = get_authoritative_boarding_counts(bus["id"], today_str)
+    def _visitor_tx(tx_conn):
+        # Enforce Seat Availability inside the protected transaction
+        stats = get_bus_seat_capacity_and_occupancy(bus["id"], today_str, service_type, conn=tx_conn)
+        if not stats or stats["available_seats"] <= 0:
+            return "ROLLBACK", {
+                "status": 400,
+                "body": {
+                    "success": False,
+                    "message": f"Bus {bus['bus_number']} ({bus['route_name']}) is FULL ({stats['total_occupancy']}/{stats['capacity']} occupied). No seats available for visitor boarding."
+                }
+            }
+
+        # Prevent Duplicate Active Visitor Boarding on same bus and service
+        existing = tx_conn.execute("""
+            SELECT id FROM visitor_attendance
+            WHERE bus_id = ? AND travel_date = ? AND UPPER(service_type) = ?
+              AND lower(trim(visitor_name)) = lower(trim(?))
+              AND status = 'BOARDED'
+        """, (bus["id"], today_str, service_type, visitor_name)).fetchone()
+
+        if existing:
+            return "ROLLBACK", {
+                "status": 409,
+                "body": {
+                    "success": False,
+                    "message": f"Boarding attendance for {visitor_name} is already confirmed on Bus {bus['bus_number']} ({service_type.capitalize()} Service) today."
+                }
+            }
+
+        # Atomic conditional insert guarded by live occupancy < capacity
+        guard_sql = _atomic_capacity_guard_sql(service_type)
+        cursor = tx_conn.cursor()
+        cursor.execute(f"""
+            INSERT INTO visitor_attendance (bus_id, visitor_name, visitor_type, category, boarding_time, travel_date, service_type, status, device_token)
+            SELECT ?, ?, ?, 'visitor', ?, ?, ?, 'BOARDED', ?
+            WHERE {guard_sql}
+        """, (
+            bus["id"], visitor_name, visitor_type, now_time, today_str, service_type, device_token,
+            today_str, bus["id"], today_str, bus["id"], bus["id"]
+        ))
+        if getattr(cursor, "rowcount", 0) == 0:
+            stats_full = get_bus_seat_capacity_and_occupancy(bus["id"], today_str, service_type, conn=tx_conn)
+            return "ROLLBACK", {
+                "status": 400,
+                "body": {
+                    "success": False,
+                    "message": f"Bus {bus['bus_number']} ({bus['route_name']}) is FULL ({stats_full['total_occupancy']}/{stats_full['capacity']} occupied). No seats available for visitor boarding."
+                }
+            }
+
+        updated_stats = get_bus_seat_capacity_and_occupancy(bus["id"], today_str, service_type, conn=tx_conn)
+        auth_counts = get_authoritative_boarding_counts(bus["id"], today_str, conn=tx_conn)
+        return "COMMIT", {
+            "status": 200,
+            "updated_stats": updated_stats,
+            "auth_counts": auth_counts
+        }
+
+    tx_res = _run_atomic_capacity_tx(bus["id"], today_str, service_type, _visitor_tx)
+    if tx_res["status"] != 200:
+        return jsonify(tx_res["body"]), tx_res["status"]
+
+    updated_stats = tx_res["updated_stats"]
+    auth_counts = tx_res["auth_counts"]
     active_occupancy = auth_counts["morning_boarded"] if service_type == "MORNING" else auth_counts["return_boarded"]
     if updated_stats and updated_stats.get("is_full"):
         trigger_bus_full_attendance_notification(

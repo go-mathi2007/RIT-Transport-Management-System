@@ -840,7 +840,7 @@ function renderAllBusStatusTable(buses) {
                 <td><span class="badge ${isTracking ? 'badge-live' : 'badge-offline'}">${escapeHTML(b.tracking_status)}</span></td>
                 <td><span class="badge ${isLate ? 'badge-late' : 'badge-ontime'}">${escapeHTML(b.delay_status)}</span></td>
                 <td><span class="badge ${isFull ? 'badge-full' : 'badge-avail'}">${escapeHTML(b.capacity_status)}</span></td>
-                <td><strong>${b.total_boarded_today}</strong> / ${b.capacity}<div style="font-size:11px; color:#64748b;">(🌅 ${b.morning_boarded || 0} &bull; 🌆 ${b.return_boarded || 0})</div></td>
+                <td><strong>${b.total_boarded_today}</strong> / ${b.capacity}<div style="font-size:11px; color:#64748b;">(🌅 ${b.morning_boarded || 0}/${b.capacity}${b.morning_full ? ' <strong style="color:#dc2626;">FULL</strong>' : ''} &bull; 🌆 ${b.return_boarded || 0}/${b.capacity}${b.return_full ? ' <strong style="color:#dc2626;">FULL</strong>' : ''})</div></td>
                 <td>${escapeHTML(b.scheduled_arrival_time)}</td>
                 <td><strong>${escapeHTML(b.estimated_arrival_time)}</strong></td>
                 <td><span class="badge ${isEmergency ? 'badge-emergency' : 'badge-offline'}">${escapeHTML(b.emergency_status)}</span></td>
@@ -987,7 +987,7 @@ async function loadSeatAvailability() {
                         <td><strong style="color: ${b.seats_available === 0 ? '#dc2626' : '#16a34a'};">${b.seats_available !== undefined ? b.seats_available : Math.max(0, b.capacity - b.total_boarded_today)} seats</strong></td>
                         <td>
                             ${b.total_boarded_today} boarded
-                            <div style="font-size:11px; color:#64748b;">(🌅 ${b.morning_boarded || 0} &bull; 🌆 ${b.return_boarded || 0})</div>
+                            <div style="font-size:11px; color:#64748b;">(🌅 ${b.morning_boarded || 0}/${b.capacity}${b.morning_full ? ' <strong style="color:#dc2626;">FULL</strong>' : ''} &bull; 🌆 ${b.return_boarded || 0}/${b.capacity}${b.return_full ? ' <strong style="color:#dc2626;">FULL</strong>' : ''})</div>
                             ${visitorInfo}
                         </td>
                         <td><span class="badge ${b.is_full ? 'badge-full' : 'badge-avail'}">${escapeHTML(b.status)}</span></td>
@@ -1009,22 +1009,42 @@ async function loadSeatAvailability() {
             if (svisEl) svisEl.textContent = totalStudentVis;
             if (totEl) totEl.textContent = totalBoarded;
 
-            // Bus full alerts container
+            // Bus full alerts container (independent Morning and Return alerts)
             const fullContainer = document.getElementById('busFullAlertsContainer');
             if (fullContainer) {
-                const fullBuses = data.buses.filter(b => b.is_full);
-                if (fullBuses.length > 0) {
-                    fullContainer.innerHTML = fullBuses.map(b => `
-                        <div style="background:#fef2e2; border:1px solid #fecaca; border-left:4px solid var(--danger); border-radius:8px; padding:16px; margin-bottom:12px;">
-                            <div style="display:flex; justify-content:space-between; align-items:center;">
-                                <h4 style="margin:0; color:var(--danger); font-size:15px;">🚨 Bus ${escapeHTML(b.bus_number)} is FULL</h4>
-                                <span class="badge badge-full">CAPACITY REACHED</span>
+                const alertsHtml = [];
+                data.buses.forEach(b => {
+                    const mFull = b.morning_full !== undefined ? b.morning_full : (b.morning_boarded >= b.capacity);
+                    const rFull = b.return_full !== undefined ? b.return_full : (b.return_boarded >= b.capacity);
+                    if (mFull) {
+                        alertsHtml.push(`
+                            <div style="background:#fef2f2; border:1px solid #fecaca; border-left:4px solid var(--danger); border-radius:8px; padding:16px; margin-bottom:12px;">
+                                <div style="display:flex; justify-content:space-between; align-items:center;">
+                                    <h4 style="margin:0; color:var(--danger); font-size:15px;">🚨 Bus ${escapeHTML(b.bus_number)} – Morning FULL</h4>
+                                    <span class="badge badge-full">MORNING ${b.morning_boarded}/${b.capacity}</span>
+                                </div>
+                                <p style="margin:8px 0 0; color:#1e293b; font-size:13px;">
+                                    Morning boarding has reached full capacity (${b.morning_boarded}/${b.capacity}).
+                                </p>
                             </div>
-                            <p style="margin:8px 0 0; color:#1e293b; font-size:13px;">
-                                Bus ${escapeHTML(b.bus_number)} is FULL. All ${b.capacity} seats are occupied (${b.active_service_boarded !== undefined ? b.active_service_boarded : b.capacity}/${b.capacity} boarded in current trip).
-                            </p>
-                        </div>
-                    `).join('');
+                        `);
+                    }
+                    if (rFull) {
+                        alertsHtml.push(`
+                            <div style="background:#fef2f2; border:1px solid #fecaca; border-left:4px solid var(--danger); border-radius:8px; padding:16px; margin-bottom:12px;">
+                                <div style="display:flex; justify-content:space-between; align-items:center;">
+                                    <h4 style="margin:0; color:var(--danger); font-size:15px;">🚨 Bus ${escapeHTML(b.bus_number)} – Return FULL</h4>
+                                    <span class="badge badge-full">RETURN ${b.return_boarded}/${b.capacity}</span>
+                                </div>
+                                <p style="margin:8px 0 0; color:#1e293b; font-size:13px;">
+                                    Return boarding has reached full capacity (${b.return_boarded}/${b.capacity}).
+                                </p>
+                            </div>
+                        `);
+                    }
+                });
+                if (alertsHtml.length > 0) {
+                    fullContainer.innerHTML = alertsHtml.join('');
                 } else {
                     fullContainer.innerHTML = '<div style="background:#f0fdf4; border:1px solid #bbf7d0; border-left:4px solid #16a34a; border-radius:8px; padding:16px; color:#166534; font-size:14px;">✅ All campus buses currently have seats available. No bus full alerts.</div>';
                 }

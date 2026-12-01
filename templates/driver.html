@@ -1077,16 +1077,24 @@
                     const cap = data.capacity || 50;
 
                     if (countBadge) countBadge.textContent = count;
-                    if (morningBadge) morningBadge.textContent = morningCount;
-                    if (eveningBadge) eveningBadge.textContent = eveningCount;
+                    if (morningBadge) {
+                        morningBadge.textContent = morningCount >= cap ? `${morningCount}/${cap} FULL` : `${morningCount}/${cap}`;
+                    }
+                    if (eveningBadge) {
+                        eveningBadge.textContent = eveningCount >= cap ? `${eveningCount}/${cap} FULL` : `${eveningCount}/${cap}`;
+                    }
                     if (capBadge) capBadge.textContent = cap;
 
                     // Evaluate bus full alert based on the active session occupancy (Morning vs Return), not cumulative sum
                     const activeService = (data.current_service_type || (new Date().getHours() < 13 ? "MORNING" : "RETURN")).toUpperCase();
                     const activeOccupancy = (activeService === "MORNING") ? morningCount : eveningCount;
+                    const serviceLabel = (activeService === "MORNING") ? "Morning" : "Return";
 
                     if (activeOccupancy >= cap) {
-                        if (fullBanner) fullBanner.style.display = "block";
+                        if (fullBanner) {
+                            fullBanner.textContent = `⚠️ BUS IS FULL (${serviceLabel}: ${activeOccupancy}/${cap}): Boarding limit reached for ${serviceLabel} service.`;
+                            fullBanner.style.display = "block";
+                        }
                     } else {
                         if (fullBanner) fullBanner.style.display = "none";
                     }
