@@ -1222,14 +1222,6 @@
             <div
                 style="display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:16px; margin-bottom:16px;">
                 <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:12px; padding:18px;">
-                    <div style="font-size:12px; font-weight:700; color:#64748b; text-transform:uppercase;">Today's
-                        Boarding Count</div>
-                    <div id="kpiTodayBoarded" style="font-size:32px; font-weight:900; color:#075fce; margin-top:4px;">0
-                    </div>
-                    <div style="font-size:11px; color:#94a3b8; margin-top:2px;">Calculated using today's service date
-                    </div>
-                </div>
-                <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:12px; padding:18px;">
                     <div style="font-size:12px; font-weight:700; color:#0369a1; text-transform:uppercase;">🌅 Morning
                         Boarding</div>
                     <div id="kpiMorningBoarded" style="font-size:32px; font-weight:900; color:#0284c7; margin-top:4px;">0
@@ -3363,7 +3355,8 @@
 
                 if (data.success && Array.isArray(data.attendance)) {
                     attendanceCache = data.attendance;
-                    document.getElementById("kpiTodayBoarded").textContent = data.total_boarded_today || 0;
+                    const todayEl = document.getElementById("kpiTodayBoarded");
+                    if (todayEl) todayEl.textContent = data.total_boarded_today || 0;
                     const mEl = document.getElementById("kpiMorningBoarded");
                     if (mEl) mEl.textContent = (data.morning_boarded !== undefined ? data.morning_boarded : (data.total_morning_today || 0));
                     const rEl = document.getElementById("kpiReturnBoarded");
