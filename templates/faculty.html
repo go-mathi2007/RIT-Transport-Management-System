@@ -462,7 +462,10 @@
 
         <div style="padding:10px 18px; display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #f1f5f9;">
             <span style="font-size:12px; color:#64748b;" id="notifCountSummary">0 alerts</span>
-            <button type="button" onclick="markAllNotificationsRead()" style="background:none; border:none; color:#075fce; font-size:12px; font-weight:700; cursor:pointer;">Mark all as read</button>
+            <div style="display:flex; gap:10px; align-items:center;">
+                <button type="button" onclick="markAllNotificationsRead()" style="background:none; border:none; color:#075fce; font-size:12px; font-weight:700; cursor:pointer;">Mark all as read</button>
+                <button type="button" onclick="clearAllNotifications()" style="background:none; border:none; color:#dc2626; font-size:12px; font-weight:700; cursor:pointer;">🗑️ Clear All</button>
+            </div>
         </div>
 
         <div id="notificationsListContainer" style="flex:1; overflow-y:auto; padding:12px 18px;">
@@ -1132,54 +1135,107 @@ function toggleNotificationsDrawer() {
     }
 }
 
-async function loadInAppNotifications() {
+let cachedInAppNotifications = [];
+
+function renderInAppNotifications(notifs, unreadCountOverride) {
     const container = document.getElementById("notificationsListContainer");
     const badge = document.getElementById("notifCountBadge");
     const summary = document.getElementById("notifCountSummary");
+    const unreadCount = unreadCountOverride !== undefined
+        ? unreadCountOverride
+        : notifs.filter(n => !n.is_read).length;
 
+    if (unreadCount > 0) {
+        badge.textContent = unreadCount;
+        badge.style.display = "inline-block";
+    } else {
+        badge.style.display = "none";
+    }
+    summary.textContent = `${notifs.length} total · ${unreadCount} unread`;
+
+    if (notifs.length === 0) {
+        container.innerHTML = '<div style="text-align:center; padding:40px; color:#94a3b8;">No notifications right now.</div>';
+        return;
+    }
+
+    const typeColors = {
+        EMERGENCY_SOS: "#fee2e2",
+        DELAY_ALERT: "#fef3c7",
+        BUS_FULL: "#fef2f2",
+        NOTICE: "#f0fdf4"
+    };
+    container.innerHTML = notifs.map(n => {
+        const isUnread = !n.is_read;
+        const bg = typeColors[n.alert_type] || "#f8fafc";
+        return `
+            <div id="notif-card-${n.id}" style="background:${bg}; border:1px solid ${isUnread ? '#075fce' : '#e2e8f0'}; border-radius:8px; padding:12px; margin-bottom:10px;">
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin-bottom:4px;">
+                    <strong style="font-size:13px; color:#1e293b;">${escapeHtml(n.title)}</strong>
+                    <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+                        <span style="font-size:10px; color:#64748b;">${escapeHtml(n.created_at || '')}</span>
+                        <button type="button" onclick="deleteSingleNotification(${n.id})" title="Delete notification" aria-label="Delete notification" style="background:none; border:none; color:#dc2626; font-size:13px; cursor:pointer; padding:2px 4px; line-height:1;">🗑️</button>
+                    </div>
+                </div>
+                <p style="font-size:12px; color:#334155; margin:0 0 6px 0; line-height:1.4;">${escapeHtml(n.message)}</p>
+                ${isUnread ? `<button type="button" onclick="markSingleNotificationRead(${n.id})" style="background:none; border:none; color:#075fce; font-size:11px; font-weight:700; cursor:pointer; padding:0;">Mark as read</button>` : ''}
+            </div>
+        `;
+    }).join("");
+}
+
+async function loadInAppNotifications() {
+    const container = document.getElementById("notificationsListContainer");
     try {
         const res = await fetch("/api/notifications", { cache: "no-store" });
         const data = await res.json();
         if (data.success && Array.isArray(data.notifications)) {
-            const notifs = data.notifications;
-            const unreadCount = data.unread_count || 0;
-
-            if (unreadCount > 0) {
-                badge.textContent = unreadCount;
-                badge.style.display = "inline-block";
-            } else {
-                badge.style.display = "none";
-            }
-            summary.textContent = `${notifs.length} total · ${unreadCount} unread`;
-
-            if (notifs.length === 0) {
-                container.innerHTML = '<div style="text-align:center; padding:40px; color:#94a3b8;">No notifications right now.</div>';
-                return;
-            }
-
-            container.innerHTML = notifs.map(n => {
-                const isUnread = !n.is_read;
-                const typeColors = {
-                    EMERGENCY_SOS: "#fee2e2",
-                    DELAY_ALERT: "#fef3c7",
-                    BUS_FULL: "#fef2f2",
-                    NOTICE: "#f0fdf4"
-                };
-                const bg = typeColors[n.alert_type] || "#f8fafc";
-                return `
-                    <div style="background:${bg}; border:1px solid ${isUnread ? '#075fce' : '#e2e8f0'}; border-radius:8px; padding:12px; margin-bottom:10px;">
-                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                            <strong style="font-size:13px; color:#1e293b;">${escapeHtml(n.title)}</strong>
-                            <span style="font-size:10px; color:#64748b;">${escapeHtml(n.created_at || '')}</span>
-                        </div>
-                        <p style="font-size:12px; color:#334155; margin:0 0 6px 0; line-height:1.4;">${escapeHtml(n.message)}</p>
-                        ${isUnread ? `<button type="button" onclick="markSingleNotificationRead(${n.id})" style="background:none; border:none; color:#075fce; font-size:11px; font-weight:700; cursor:pointer; padding:0;">Mark as read</button>` : ''}
-                    </div>
-                `;
-            }).join("");
+            cachedInAppNotifications = data.notifications;
+            renderInAppNotifications(cachedInAppNotifications, data.unread_count || 0);
         }
     } catch (e) {
         container.innerHTML = '<div style="text-align:center; padding:30px; color:#dc2626;">Network error loading notifications.</div>';
+    }
+}
+
+async function deleteSingleNotification(id) {
+    const previous = cachedInAppNotifications.slice();
+    cachedInAppNotifications = cachedInAppNotifications.filter(n => n.id !== id);
+    renderInAppNotifications(cachedInAppNotifications);
+    try {
+        const res = await fetch(`/api/notifications/${id}`, { method: "DELETE" });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+            cachedInAppNotifications = previous;
+            renderInAppNotifications(cachedInAppNotifications);
+            alert(data.message || "Failed to delete notification.");
+        } else if (data.unread_count !== undefined) {
+            renderInAppNotifications(cachedInAppNotifications, data.unread_count);
+        }
+    } catch (e) {
+        cachedInAppNotifications = previous;
+        renderInAppNotifications(cachedInAppNotifications);
+        alert("Network error deleting notification.");
+    }
+}
+
+async function clearAllNotifications() {
+    if (cachedInAppNotifications.length === 0) return;
+    if (!confirm("Clear all your notifications? This will remove them from your view.")) return;
+    const previous = cachedInAppNotifications.slice();
+    cachedInAppNotifications = [];
+    renderInAppNotifications(cachedInAppNotifications, 0);
+    try {
+        const res = await fetch("/api/notifications/clear-all", { method: "DELETE" });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+            cachedInAppNotifications = previous;
+            renderInAppNotifications(cachedInAppNotifications);
+            alert(data.message || "Failed to clear notifications.");
+        }
+    } catch (e) {
+        cachedInAppNotifications = previous;
+        renderInAppNotifications(cachedInAppNotifications);
+        alert("Network error clearing notifications.");
     }
 }
 

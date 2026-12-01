@@ -605,6 +605,7 @@
             <div>
                 <button class="btn-action btn-ack" id="btnTogglePushPane" onclick="toggleWebPushSubscription()">🔔 Enable Web Push</button>
                 <button class="btn-action btn-res" onclick="markAllNotificationsRead()">✓ Mark All Read</button>
+                <button class="btn-action" style="background:#fee2e2; color:#b91c1c; border:1px solid #fca5a5;" onclick="clearAllNotifications()">🗑️ Clear All</button>
             </div>
         </div>
 
@@ -1165,37 +1166,92 @@ async function updateEmergencyStatus(alertId, newStatus) {
     }
 }
 
+let cachedInchargeNotifications = [];
+
+function renderInchargeNotifications(notifs, unreadCountOverride) {
+    const badge = document.getElementById('notifBadge');
+    const unreadCount = unreadCountOverride !== undefined
+        ? unreadCountOverride
+        : notifs.filter(n => !n.is_read).length;
+    if (badge) {
+        badge.textContent = unreadCount;
+        badge.style.display = unreadCount > 0 ? 'inline-block' : 'none';
+    }
+
+    const container = document.getElementById('notificationsListContainer');
+    if (!container) return;
+
+    if (!notifs || notifs.length === 0) {
+        container.innerHTML = '<div style="text-align:center; padding:30px; color:#64748b;">No notifications recorded.</div>';
+        return;
+    }
+
+    container.innerHTML = notifs.map(n => `
+        <div id="notif-card-${n.id}" style="background:${n.is_read ? '#ffffff' : '#f0fdf4'}; border:1px solid ${n.is_read ? '#e2e8f0' : '#86efac'}; border-radius:10px; padding:16px; margin-bottom:12px; box-shadow:0 1px 4px rgba(0,0,0,0.03);">
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:10px; margin-bottom:6px;">
+                <h4 style="margin:0; font-size:15px; color:var(--dark);">${escapeHTML(n.title)}</h4>
+                <div style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
+                    <span style="font-size:12px; color:#64748b;">${escapeHTML(n.created_at)}</span>
+                    <button type="button" onclick="deleteSingleNotification(${n.id})" title="Delete notification" aria-label="Delete notification" style="background:#fee2e2; color:#b91c1c; border:1px solid #fca5a5; border-radius:6px; font-size:12px; font-weight:700; cursor:pointer; padding:3px 8px;">🗑️</button>
+                </div>
+            </div>
+            <p style="margin:0; font-size:13px; color:#334155; line-height:1.5;">${escapeHTML(n.message)}</p>
+        </div>
+    `).join('');
+}
+
 async function loadNotifications() {
     try {
-        const res = await fetch('/api/notifications');
+        const res = await fetch('/api/notifications', { cache: 'no-store' });
         const data = await res.json();
-        if (data.success) {
-            const badge = document.getElementById('notifBadge');
-            if (badge) {
-                badge.textContent = data.unread_count;
-                badge.style.display = data.unread_count > 0 ? 'inline-block' : 'none';
-            }
-
-            const container = document.getElementById('notificationsListContainer');
-            if (!container) return;
-
-            if (!data.notifications || data.notifications.length === 0) {
-                container.innerHTML = '<div style="text-align:center; padding:30px; color:#64748b;">No notifications recorded.</div>';
-                return;
-            }
-
-            container.innerHTML = data.notifications.map(n => `
-                <div style="background:${n.is_read ? '#ffffff' : '#f0fdf4'}; border:1px solid ${n.is_read ? '#e2e8f0' : '#86efac'}; border-radius:10px; padding:16px; margin-bottom:12px; box-shadow:0 1px 4px rgba(0,0,0,0.03);">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-                        <h4 style="margin:0; font-size:15px; color:var(--dark);">${escapeHTML(n.title)}</h4>
-                        <span style="font-size:12px; color:#64748b;">${escapeHTML(n.created_at)}</span>
-                    </div>
-                    <p style="margin:0; font-size:13px; color:#334155; line-height:1.5;">${escapeHTML(n.message)}</p>
-                </div>
-            `).join('');
+        if (data.success && Array.isArray(data.notifications)) {
+            cachedInchargeNotifications = data.notifications;
+            renderInchargeNotifications(cachedInchargeNotifications, data.unread_count || 0);
         }
     } catch (e) {
         console.error("Error loading notifications:", e);
+    }
+}
+
+async function deleteSingleNotification(id) {
+    const previous = cachedInchargeNotifications.slice();
+    cachedInchargeNotifications = cachedInchargeNotifications.filter(n => n.id !== id);
+    renderInchargeNotifications(cachedInchargeNotifications);
+    try {
+        const res = await fetch(`/api/notifications/${id}`, { method: 'DELETE' });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+            cachedInchargeNotifications = previous;
+            renderInchargeNotifications(cachedInchargeNotifications);
+            alert(data.message || "Failed to delete notification.");
+        } else if (data.unread_count !== undefined) {
+            renderInchargeNotifications(cachedInchargeNotifications, data.unread_count);
+        }
+    } catch (e) {
+        cachedInchargeNotifications = previous;
+        renderInchargeNotifications(cachedInchargeNotifications);
+        alert("Network error deleting notification.");
+    }
+}
+
+async function clearAllNotifications() {
+    if (cachedInchargeNotifications.length === 0) return;
+    if (!confirm("Clear all your notifications? This will remove them from your view.")) return;
+    const previous = cachedInchargeNotifications.slice();
+    cachedInchargeNotifications = [];
+    renderInchargeNotifications(cachedInchargeNotifications, 0);
+    try {
+        const res = await fetch('/api/notifications/clear-all', { method: 'DELETE' });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+            cachedInchargeNotifications = previous;
+            renderInchargeNotifications(cachedInchargeNotifications);
+            alert(data.message || "Failed to clear notifications.");
+        }
+    } catch (e) {
+        cachedInchargeNotifications = previous;
+        renderInchargeNotifications(cachedInchargeNotifications);
+        alert("Network error clearing notifications.");
     }
 }
 

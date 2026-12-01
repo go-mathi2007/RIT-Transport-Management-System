@@ -309,8 +309,8 @@ def get_now_time_str():
     return get_kolkata_now().strftime("%I:%M %p")
 
 def get_current_service_type():
-    """Determines whether current time is Morning or Return service (cutoff: 1:00 PM)."""
-    return "MORNING" if get_kolkata_now().hour < 13 else "RETURN"
+    """Determines whether current time is Morning or Return service (cutoff: 12:00 PM Asia/Kolkata)."""
+    return "MORNING" if get_kolkata_now().hour < 12 else "RETURN"
 
 def get_kolkata_str(fmt="%d-%m-%Y %I:%M:%S %p"):
     """Returns current timestamp string in Asia/Kolkata timezone."""
@@ -1854,6 +1854,18 @@ def setup_database():
             created_at TEXT NOT NULL,
             FOREIGN KEY (recipient_user_id) REFERENCES users(id) ON DELETE CASCADE,
             FOREIGN KEY (bus_id) REFERENCES buses(id) ON DELETE SET NULL
+        )
+    """)
+
+    # Per-user notification hide/delete tracking (preserves shared announcements for other users)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS user_hidden_notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            notification_id INTEGER NOT NULL,
+            viewer_type TEXT NOT NULL,
+            viewer_id INTEGER NOT NULL,
+            hidden_at TEXT NOT NULL,
+            UNIQUE(notification_id, viewer_type, viewer_id)
         )
     """)
 
@@ -4022,9 +4034,8 @@ def driver_scan_qr():
 
     today_str = get_today_date_str()
     now_time = get_now_time_str()
-    service_type = (data.get("service_type") or get_current_service_type()).strip().upper()
-    if service_type not in ["MORNING", "RETURN"]:
-        service_type = "RETURN" if service_type == "EVENING" else "MORNING"
+    # Automatic server-side AM/PM classification in Asia/Kolkata (< 12:00 PM -> MORNING, >= 12:00 PM -> RETURN)
+    service_type = get_current_service_type()
     conn.close()
 
     def _driver_tx(tx_conn):
@@ -4283,11 +4294,8 @@ def passenger_scan_bus_qr():
     today_str = get_today_date_str()
     now_time = get_now_time_str()
 
-    service_arg = (data.get("service_type") or "").strip().upper()
-    if service_arg in ["MORNING", "RETURN"]:
-        service_type = service_arg
-    else:
-        service_type = get_current_service_type()
+    # Automatic server-side AM/PM classification in Asia/Kolkata (< 12:00 PM -> MORNING, >= 12:00 PM -> RETURN)
+    service_type = get_current_service_type()
     conn.close()
 
     def _passenger_tx(tx_conn):
@@ -4515,7 +4523,7 @@ def get_attendance_reports():
             if b_row:
                 bus_capacity = b_row["capacity"]
     else:
-        raw_date = (request.args.get("date") or today_str).strip()
+        raw_date = "ALL" if (request.args.get("date") or "").strip().upper() == "ALL" else today_str
 
     bus_filter = request.args.get("bus_id")
     search_filter = (request.args.get("search") or "").strip()
@@ -4572,8 +4580,11 @@ def get_attendance_reports():
         params.append(int(bus_filter))
 
     if service_filter and service_filter != "ALL":
-        query += " AND UPPER(qa.service_type) = ?"
-        params.append(service_filter)
+        if service_filter in ("RETURN", "EVENING"):
+            query += " AND COALESCE(UPPER(qa.service_type), 'MORNING') IN ('RETURN', 'EVENING')"
+        else:
+            query += " AND COALESCE(UPPER(qa.service_type), 'MORNING') = ?"
+            params.append(service_filter)
 
     if search_filter:
         query += " AND (lower(u.name) LIKE ? OR lower(u.register_number) LIKE ? OR lower(b.bus_number) LIKE ?)"
@@ -4587,6 +4598,7 @@ def get_attendance_reports():
     vis_query = """
         SELECT va.id, va.boarding_time, va.travel_date, va.status, COALESCE(va.service_type, 'MORNING') as service_type,
                va.visitor_name as passenger_name, 'VISITOR' as register_number,
+               va.visitor_type,
                (CASE WHEN lower(va.visitor_type) = 'parent' THEN 'Parent Visitor' ELSE 'Student Visitor' END) as role,
                'Visitor' as department,
                b.id as bus_id, b.bus_number, b.route_name,
@@ -4608,8 +4620,11 @@ def get_attendance_reports():
         vis_query += " AND va.bus_id = ?"
         vis_params.append(int(bus_filter))
     if service_filter and service_filter != "ALL":
-        vis_query += " AND UPPER(va.service_type) = ?"
-        vis_params.append(service_filter)
+        if service_filter in ("RETURN", "EVENING"):
+            vis_query += " AND COALESCE(UPPER(va.service_type), 'MORNING') IN ('RETURN', 'EVENING')"
+        else:
+            vis_query += " AND COALESCE(UPPER(va.service_type), 'MORNING') = ?"
+            vis_params.append(service_filter)
     if search_filter:
         vis_query += " AND (lower(va.visitor_name) LIKE ? OR lower(b.bus_number) LIKE ?)"
         wildcard = f"%{search_filter.lower()}%"
@@ -5170,43 +5185,85 @@ def update_emergency_alert_status(alert_id):
 # PHASE 2: SMART NOTIFICATION APIS
 # ============================================================
 
+def _ensure_hidden_notifications_table(conn):
+    """Ensures per-user notification deletion table exists on both SQLite and Turso."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS user_hidden_notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            notification_id INTEGER NOT NULL,
+            viewer_type TEXT NOT NULL,
+            viewer_id INTEGER NOT NULL,
+            hidden_at TEXT NOT NULL,
+            UNIQUE(notification_id, viewer_type, viewer_id)
+        )
+    """)
+
+
+def _get_notification_viewer_scope(conn, user_id, user_type):
+    """
+    Returns (viewer_type, viewer_id, where_sql, where_params) scoping app_notifications
+    to the currently authenticated user without exposing other users' notifications.
+    """
+    if user_type == "driver":
+        drv = conn.execute("SELECT assigned_bus_id FROM drivers WHERE id = ?", (user_id,)).fetchone()
+        assigned_bus = drv["assigned_bus_id"] if drv else None
+        return (
+            "driver",
+            int(user_id),
+            "an.recipient_role = 'driver' AND (an.bus_id = ? OR an.bus_id IS NULL)",
+            [assigned_bus],
+        )
+    return (
+        "user",
+        int(user_id),
+        "an.recipient_user_id = ?",
+        [user_id],
+    )
+
+
+def _get_unread_notification_count(conn, viewer_type, viewer_id, where_sql, where_params):
+    row = conn.execute(f"""
+        SELECT COUNT(*) as c
+        FROM app_notifications an
+        WHERE {where_sql}
+          AND an.is_read = 0
+          AND NOT EXISTS (
+              SELECT 1 FROM user_hidden_notifications uhn
+              WHERE uhn.notification_id = an.id
+                AND uhn.viewer_type = ?
+                AND uhn.viewer_id = ?
+          )
+    """, (*where_params, viewer_type, viewer_id)).fetchone()
+    return row["c"] if row else 0
+
+
 @app.route("/api/notifications", methods=["GET"])
 def get_user_notifications():
-    """Returns in-app notifications for authenticated user, with unread count."""
+    """Returns in-app notifications for authenticated user, excluding per-user deleted items."""
     user_id = session.get("user_id")
     user_type = session.get("user_type")
     if not user_id:
         return jsonify({"success": False, "message": "Authentication required."}), 401
 
     conn = get_connection()
-    if user_type == "driver":
-        drv = conn.execute("SELECT assigned_bus_id FROM drivers WHERE id = ?", (user_id,)).fetchone()
-        assigned_bus = drv["assigned_bus_id"] if drv else None
-        notifications = conn.execute("""
-            SELECT an.id, an.bus_id, an.alert_type, an.title, an.message, an.metadata_json, an.is_read, an.created_at,
-                   b.bus_number
-            FROM app_notifications an
-            LEFT JOIN buses b ON an.bus_id = b.id
-            WHERE an.recipient_role = 'driver' AND (an.bus_id = ? OR an.bus_id IS NULL)
-            ORDER BY an.id DESC LIMIT 40
-        """, (assigned_bus,)).fetchall()
-        unread_count = conn.execute("""
-            SELECT COUNT(*) as c FROM app_notifications
-            WHERE recipient_role = 'driver' AND (bus_id = ? OR bus_id IS NULL) AND is_read = 0
-        """, (assigned_bus,)).fetchone()["c"]
-    else:
-        notifications = conn.execute("""
-            SELECT an.id, an.bus_id, an.alert_type, an.title, an.message, an.metadata_json, an.is_read, an.created_at,
-                   b.bus_number
-            FROM app_notifications an
-            LEFT JOIN buses b ON an.bus_id = b.id
-            WHERE an.recipient_user_id = ?
-            ORDER BY an.id DESC LIMIT 40
-        """, (user_id,)).fetchall()
-        unread_count = conn.execute("""
-            SELECT COUNT(*) as c FROM app_notifications
-            WHERE recipient_user_id = ? AND is_read = 0
-        """, (user_id,)).fetchone()["c"]
+    _ensure_hidden_notifications_table(conn)
+    viewer_type, viewer_id, where_sql, where_params = _get_notification_viewer_scope(conn, user_id, user_type)
+
+    notifications = conn.execute(f"""
+        SELECT an.id, an.bus_id, an.alert_type, an.title, an.message, an.metadata_json, an.is_read, an.created_at,
+               b.bus_number
+        FROM app_notifications an
+        LEFT JOIN buses b ON an.bus_id = b.id
+        WHERE {where_sql}
+          AND NOT EXISTS (
+              SELECT 1 FROM user_hidden_notifications uhn
+              WHERE uhn.notification_id = an.id
+                AND uhn.viewer_type = ?
+                AND uhn.viewer_id = ?
+          )
+        ORDER BY an.id DESC LIMIT 40
+    """, (*where_params, viewer_type, viewer_id)).fetchall()
+    unread_count = _get_unread_notification_count(conn, viewer_type, viewer_id, where_sql, where_params)
 
     conn.close()
 
@@ -5229,6 +5286,7 @@ def get_user_notifications():
 @app.route("/api/notifications/mark-read", methods=["POST"])
 def mark_notifications_read():
     user_id = session.get("user_id")
+    user_type = session.get("user_type")
     if not user_id:
         return jsonify({"success": False, "message": "Authentication required."}), 401
 
@@ -5236,14 +5294,111 @@ def mark_notifications_read():
     notif_id = data.get("notification_id")
 
     conn = get_connection()
+    _ensure_hidden_notifications_table(conn)
+    _, _, where_sql, where_params = _get_notification_viewer_scope(conn, user_id, user_type)
+    # Strip 'an.' alias for single-table UPDATE
+    update_where = where_sql.replace("an.", "")
     if notif_id:
-        conn.execute("UPDATE app_notifications SET is_read = 1 WHERE id = ? AND recipient_user_id = ?", (notif_id, user_id))
+        conn.execute(f"UPDATE app_notifications SET is_read = 1 WHERE id = ? AND {update_where}", (notif_id, *where_params))
     else:
-        conn.execute("UPDATE app_notifications SET is_read = 1 WHERE recipient_user_id = ?", (user_id,))
+        conn.execute(f"UPDATE app_notifications SET is_read = 1 WHERE {update_where}", tuple(where_params))
     conn.commit()
     conn.close()
 
     return jsonify({"success": True, "message": "Notifications marked as read."})
+
+
+@app.route("/api/notifications/<int:notif_id>", methods=["DELETE"])
+@app.route("/api/notifications/delete", methods=["POST"])
+def delete_user_notification(notif_id=None):
+    """
+    Per-user notification deletion: hides the notification only for the currently logged-in user.
+    Shared notifications remain visible for all other recipients. Never modifies Web Push subscriptions.
+    """
+    user_id = session.get("user_id")
+    user_type = session.get("user_type")
+    if not user_id:
+        return jsonify({"success": False, "message": "Authentication required."}), 401
+
+    if notif_id is None:
+        data = request.get_json(silent=True) or request.form
+        try:
+            notif_id = int(data.get("notification_id"))
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "Valid notification_id is required."}), 400
+
+    conn = get_connection()
+    _ensure_hidden_notifications_table(conn)
+    viewer_type, viewer_id, where_sql, where_params = _get_notification_viewer_scope(conn, user_id, user_type)
+
+    exists_row = conn.execute("SELECT id FROM app_notifications WHERE id = ?", (notif_id,)).fetchone()
+    if not exists_row:
+        conn.close()
+        return jsonify({"success": False, "message": "Notification not found."}), 404
+
+    owned_row = conn.execute(
+        f"SELECT an.id FROM app_notifications an WHERE an.id = ? AND {where_sql}",
+        (notif_id, *where_params),
+    ).fetchone()
+    if not owned_row:
+        conn.close()
+        return jsonify({"success": False, "message": "Access denied: you cannot delete another user's notification."}), 403
+
+    conn.execute("""
+        INSERT OR IGNORE INTO user_hidden_notifications (notification_id, viewer_type, viewer_id, hidden_at)
+        VALUES (?, ?, ?, ?)
+    """, (notif_id, viewer_type, viewer_id, get_kolkata_str()))
+    conn.commit()
+
+    unread_count = _get_unread_notification_count(conn, viewer_type, viewer_id, where_sql, where_params)
+    conn.close()
+
+    return jsonify({
+        "success": True,
+        "message": "Notification deleted.",
+        "deleted_id": notif_id,
+        "unread_count": unread_count
+    })
+
+
+@app.route("/api/notifications/clear-all", methods=["DELETE", "POST"])
+def clear_all_user_notifications():
+    """
+    Clears all visible notifications for the currently logged-in user only.
+    Shared notifications remain intact for all other users.
+    """
+    user_id = session.get("user_id")
+    user_type = session.get("user_type")
+    if not user_id:
+        return jsonify({"success": False, "message": "Authentication required."}), 401
+
+    conn = get_connection()
+    _ensure_hidden_notifications_table(conn)
+    viewer_type, viewer_id, where_sql, where_params = _get_notification_viewer_scope(conn, user_id, user_type)
+
+    now_str = get_kolkata_str()
+    cur = conn.execute(f"""
+        INSERT OR IGNORE INTO user_hidden_notifications (notification_id, viewer_type, viewer_id, hidden_at)
+        SELECT an.id, ?, ?, ?
+        FROM app_notifications an
+        WHERE {where_sql}
+          AND NOT EXISTS (
+              SELECT 1 FROM user_hidden_notifications uhn
+              WHERE uhn.notification_id = an.id
+                AND uhn.viewer_type = ?
+                AND uhn.viewer_id = ?
+          )
+    """, (viewer_type, viewer_id, now_str, *where_params, viewer_type, viewer_id))
+    cleared_count = getattr(cur, "rowcount", 0) or 0
+    conn.commit()
+    conn.close()
+
+    return jsonify({
+        "success": True,
+        "message": "All notifications cleared.",
+        "cleared_count": cleared_count,
+        "unread_count": 0
+    })
 
 
 @app.route("/sw.js")
@@ -9485,9 +9640,8 @@ def visitor_scan_bus_qr():
 
     today_str = get_today_date_str()
     now_time = get_now_time_str()
-    service_type = (data.get("service_type") or get_current_service_type()).strip().upper()
-    if service_type not in ["MORNING", "RETURN"]:
-        service_type = "RETURN" if service_type == "EVENING" else "MORNING"
+    # Automatic server-side AM/PM classification in Asia/Kolkata (< 12:00 PM -> MORNING, >= 12:00 PM -> RETURN)
+    service_type = get_current_service_type()
     conn.close()
 
     def _visitor_tx(tx_conn):

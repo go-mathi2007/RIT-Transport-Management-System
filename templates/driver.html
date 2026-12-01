@@ -263,6 +263,11 @@
             </div>
 
             <div class="portal-actions">
+                <button type="button" id="btnDriverNotifs" onclick="toggleNotificationsDrawer()"
+                    style="position:relative; background:#eff6ff; color:#075fce; border:1px solid #bfdbfe; border-radius:20px; padding:6px 12px; font-size:12px; font-weight:700; cursor:pointer;">
+                    🔔 Alerts <span id="notifCountBadge"
+                        style="display:none; background:#dc2626; color:#fff; border-radius:10px; padding:1px 6px; font-size:10px; margin-left:4px;">0</span>
+                </button>
                 <span class="role-chip">🚌 Driver: {{ user_name or "Driver" }}</span>
                 <a href="/logout" class="logout-btn">🚪 Logout</a>
             </div>
@@ -352,15 +357,19 @@
         <div class="driver-card" style="margin-bottom:20px; border-left:4px solid #0284c7;">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:16px;">
                 <div>
-                    <h3 style="margin:0 0 6px 0; color:var(--dark); font-size:17px;">💺 Bus {{ assigned_bus_number }} Seating Capacity</h3>
+                    <h3 style="margin:0 0 6px 0; color:var(--dark); font-size:17px;">💺 Bus {{ assigned_bus_number }}
+                        Seating Capacity</h3>
                     <p style="margin:0; font-size:13px; color:var(--gray-600);">
-                        Configure total passenger seating capacity. The system automatically alerts administrators and incharges when the bus reaches full capacity.
+                        Configure total passenger seating capacity. The system automatically alerts administrators and
+                        incharges when the bus reaches full capacity.
                     </p>
                 </div>
                 <div style="display:flex; align-items:center; gap:10px;">
                     <span style="font-size:14px; font-weight:700; color:#0f172a;">Capacity:</span>
-                    <input type="number" id="driverBusCapacityInput" min="10" max="120" value="{{ bus_capacity or 50 }}" style="width:80px; height:38px; text-align:center; font-size:15px; font-weight:700; border:1px solid #cbd5e1; border-radius:8px;">
-                    <button type="button" class="btn-action" onclick="updateBusCapacity()" style="width:auto; height:38px; padding:0 16px; background:#0284c7; color:#fff; border-radius:8px; font-weight:700; font-size:13px;">
+                    <input type="number" id="driverBusCapacityInput" min="10" max="120" value="{{ bus_capacity or 50 }}"
+                        style="width:80px; height:38px; text-align:center; font-size:15px; font-weight:700; border:1px solid #cbd5e1; border-radius:8px;">
+                    <button type="button" class="btn-action" onclick="updateBusCapacity()"
+                        style="width:auto; height:38px; padding:0 16px; background:#0284c7; color:#fff; border-radius:8px; font-weight:700; font-size:13px;">
                         💾 Save Capacity
                     </button>
                 </div>
@@ -378,8 +387,12 @@
                 <div id="gpsStatusBadge" class="status-badge-lg status-off">🔴 Location Sharing: OFF</div>
 
                 <!-- HTTP LAN GPS NOTICE -->
-                <div style="background:#eff6ff; border:1px solid #bfdbfe; border-radius:10px; padding:12px 14px; margin-bottom:16px; color:#1e40af; font-size:12px; line-height:1.5;">
-                    💡 <strong>Phone GPS over HTTP LAN:</strong> Ensure device Location (GPS) is turned ON. If your mobile Chrome restricts location over plain HTTP, enable <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code> for <code>http://10.127.97.246:5000</code>.
+                <div
+                    style="background:#eff6ff; border:1px solid #bfdbfe; border-radius:10px; padding:12px 14px; margin-bottom:16px; color:#1e40af; font-size:12px; line-height:1.5;">
+                    💡 <strong>Phone GPS over HTTP LAN:</strong> Ensure device Location (GPS) is turned ON. If your
+                    mobile Chrome restricts location over plain HTTP, enable
+                    <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code> for
+                    <code>http://10.127.97.246:5000</code>.
                 </div>
 
                 <p id="gpsStatusText" style="font-size:13px; color:var(--gray-600); margin-bottom:16px;">
@@ -473,7 +486,8 @@
                 style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:12px;">
                 <div>
                     <h3>📋 Passenger Boarding Today (Bus {{ assigned_bus_number or '---' }})</h3>
-                    <p style="font-size:13px; color:var(--gray-600);">Real-time count of students, faculty, and visitors who
+                    <p style="font-size:13px; color:var(--gray-600);">Real-time count of students, faculty, and visitors
+                        who
                         scanned the permanent bus QR code upon boarding.</p>
                 </div>
                 <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
@@ -487,7 +501,8 @@
                     </span>
                     <span class="role-tag" id="driverBoardedCountBadge"
                         style="background:#dcfce7; color:#15803d; font-size:14px; font-weight:800; padding:8px 16px; border:1px solid #86efac;">
-                        TOTAL BOARDED TODAY: <span id="boardedCountNum">0</span> (Cap: <span id="busCapacityNum">50</span>/trip)
+                        TOTAL BOARDED TODAY: <span id="boardedCountNum">0</span> (Cap: <span
+                            id="busCapacityNum">50</span>/trip)
                     </span>
                     <button type="button" onclick="loadDriverAttendanceToday()"
                         style="background:#f1f5f9; color:#334155; border:1px solid #cbd5e1; border-radius:8px; padding:6px 12px; font-size:12px; font-weight:700; cursor:pointer;">
@@ -783,7 +798,7 @@
 
         function releaseScreenWakeLock() {
             if (screenWakeLock) {
-                try { screenWakeLock.release(); } catch (e) {}
+                try { screenWakeLock.release(); } catch (e) { }
                 screenWakeLock = null;
             }
         }
@@ -1086,7 +1101,7 @@
                     if (capBadge) capBadge.textContent = cap;
 
                     // Evaluate bus full alert based on the active session occupancy (Morning vs Return), not cumulative sum
-                    const activeService = (data.current_service_type || (new Date().getHours() < 13 ? "MORNING" : "RETURN")).toUpperCase();
+                    const activeService = (data.current_service_type || (new Date().getHours() < 12 ? "MORNING" : "RETURN")).toUpperCase();
                     const activeOccupancy = (activeService === "MORNING") ? morningCount : eveningCount;
                     const serviceLabel = (activeService === "MORNING") ? "Morning" : "Return";
 
@@ -1211,48 +1226,208 @@
                 alert("Network error cancelling alert.");
             }
         }
-    
-// ==========================================
-// FEATURE 4: BUS SEAT CAPACITY CONFIGURATION
-// ==========================================
-async function updateBusCapacity() {
-    const input = document.getElementById("driverBusCapacityInput");
-    const msg = document.getElementById("capacityUpdateMsg");
-    if (!input || !msg) return;
-    const val = parseInt(input.value, 10);
-    if (isNaN(val) || val < 10 || val > 120) {
-        msg.textContent = "Please enter a valid seat capacity between 10 and 120.";
-        msg.style.color = "#b91c1c";
-        msg.style.display = "block";
-        return;
-    }
-    try {
-        const res = await fetch("/api/driver/bus/capacity", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ capacity: val })
-        });
-        const data = await res.json();
-        if (data.success) {
-            msg.textContent = "✅ " + data.message;
-            msg.style.color = "#15803d";
-            msg.style.display = "block";
-            setTimeout(() => { msg.style.display = "none"; }, 4000);
-        } else {
-            msg.textContent = "❌ " + (data.message || "Failed to update capacity.");
-            msg.style.color = "#b91c1c";
-            msg.style.display = "block";
+
+        // ==========================================
+        // FEATURE 4: BUS SEAT CAPACITY CONFIGURATION
+        // ==========================================
+        async function updateBusCapacity() {
+            const input = document.getElementById("driverBusCapacityInput");
+            const msg = document.getElementById("capacityUpdateMsg");
+            if (!input || !msg) return;
+            const val = parseInt(input.value, 10);
+            if (isNaN(val) || val < 10 || val > 120) {
+                msg.textContent = "Please enter a valid seat capacity between 10 and 120.";
+                msg.style.color = "#b91c1c";
+                msg.style.display = "block";
+                return;
+            }
+            try {
+                const res = await fetch("/api/driver/bus/capacity", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ capacity: val })
+                });
+                const data = await res.json();
+                if (data.success) {
+                    msg.textContent = "✅ " + data.message;
+                    msg.style.color = "#15803d";
+                    msg.style.display = "block";
+                    setTimeout(() => { msg.style.display = "none"; }, 4000);
+                } else {
+                    msg.textContent = "❌ " + (data.message || "Failed to update capacity.");
+                    msg.style.color = "#b91c1c";
+                    msg.style.display = "block";
+                }
+            } catch (e) {
+                msg.textContent = "Network error while saving capacity.";
+                msg.style.color = "#b91c1c";
+                msg.style.display = "block";
+            }
         }
-    } catch (e) {
-        msg.textContent = "Network error while saving capacity.";
-        msg.style.color = "#b91c1c";
-        msg.style.display = "block";
-    }
-}
 
-</script>
+        let cachedDriverNotifications = [];
 
-<script src="/static/push-notifications.js"></script>
+        function toggleNotificationsDrawer() {
+            const modal = document.getElementById("notificationsDrawerModal");
+            const isShowing = modal.style.display === "flex";
+            modal.style.display = isShowing ? "none" : "flex";
+            if (!isShowing) {
+                loadInAppNotifications();
+            }
+        }
+
+        function renderInAppNotifications(notifs, unreadCountOverride) {
+            const container = document.getElementById("notificationsListContainer");
+            const badge = document.getElementById("notifCountBadge");
+            const summary = document.getElementById("notifCountSummary");
+            const unreadCount = unreadCountOverride !== undefined
+                ? unreadCountOverride
+                : notifs.filter(n => !n.is_read).length;
+
+            if (unreadCount > 0) {
+                badge.textContent = unreadCount;
+                badge.style.display = "inline-block";
+            } else {
+                badge.style.display = "none";
+            }
+            if (summary) summary.textContent = `${notifs.length} total · ${unreadCount} unread`;
+
+            if (notifs.length === 0) {
+                container.innerHTML = '<div style="text-align:center; padding:40px; color:#94a3b8;">No notifications right now.</div>';
+                return;
+            }
+
+            container.innerHTML = notifs.map(n => {
+                const isUnread = !n.is_read;
+                return `
+            <div id="notif-card-${n.id}" style="background:${isUnread ? '#eff6ff' : '#f8fafc'}; border:1px solid ${isUnread ? '#075fce' : '#e2e8f0'}; border-radius:8px; padding:12px; margin-bottom:10px;">
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin-bottom:4px;">
+                    <strong style="font-size:13px; color:#1e293b;">${escapeHtml(n.title)}</strong>
+                    <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+                        <span style="font-size:10px; color:#64748b;">${escapeHtml(n.created_at || '')}</span>
+                        <button type="button" onclick="deleteSingleNotification(${n.id})" title="Delete notification" aria-label="Delete notification" style="background:none; border:none; color:#dc2626; font-size:13px; cursor:pointer; padding:2px 4px; line-height:1;">🗑️</button>
+                    </div>
+                </div>
+                <p style="font-size:12px; color:#334155; margin:0 0 6px 0; line-height:1.4;">${escapeHtml(n.message)}</p>
+                ${isUnread ? `<button type="button" onclick="markSingleNotificationRead(${n.id})" style="background:none; border:none; color:#075fce; font-size:11px; font-weight:700; cursor:pointer; padding:0;">Mark as read</button>` : ''}
+            </div>
+        `;
+            }).join("");
+        }
+
+        async function loadInAppNotifications() {
+            const container = document.getElementById("notificationsListContainer");
+            try {
+                const res = await fetch("/api/notifications", { cache: "no-store" });
+                const data = await res.json();
+                if (data.success && Array.isArray(data.notifications)) {
+                    cachedDriverNotifications = data.notifications;
+                    renderInAppNotifications(cachedDriverNotifications, data.unread_count || 0);
+                }
+            } catch (e) {
+                if (container) container.innerHTML = '<div style="text-align:center; padding:30px; color:#dc2626;">Network error loading notifications.</div>';
+            }
+        }
+
+        async function markAllNotificationsRead() {
+            try {
+                await fetch("/api/notifications/mark-read", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ all: true })
+                });
+                loadInAppNotifications();
+            } catch (e) { }
+        }
+
+        async function markSingleNotificationRead(id) {
+            try {
+                await fetch("/api/notifications/mark-read", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ notification_id: id })
+                });
+                loadInAppNotifications();
+            } catch (e) { }
+        }
+
+        async function deleteSingleNotification(id) {
+            const previous = cachedDriverNotifications.slice();
+            cachedDriverNotifications = cachedDriverNotifications.filter(n => n.id !== id);
+            renderInAppNotifications(cachedDriverNotifications);
+            try {
+                const res = await fetch(`/api/notifications/${id}`, { method: "DELETE" });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    cachedDriverNotifications = previous;
+                    renderInAppNotifications(cachedDriverNotifications);
+                    alert(data.message || "Failed to delete notification.");
+                } else if (data.unread_count !== undefined) {
+                    renderInAppNotifications(cachedDriverNotifications, data.unread_count);
+                }
+            } catch (e) {
+                cachedDriverNotifications = previous;
+                renderInAppNotifications(cachedDriverNotifications);
+                alert("Network error deleting notification.");
+            }
+        }
+
+        async function clearAllNotifications() {
+            if (cachedDriverNotifications.length === 0) return;
+            if (!confirm("Clear all your notifications? This will remove them from your view.")) return;
+            const previous = cachedDriverNotifications.slice();
+            cachedDriverNotifications = [];
+            renderInAppNotifications(cachedDriverNotifications, 0);
+            try {
+                const res = await fetch("/api/notifications/clear-all", { method: "DELETE" });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    cachedDriverNotifications = previous;
+                    renderInAppNotifications(cachedDriverNotifications);
+                    alert(data.message || "Failed to clear notifications.");
+                }
+            } catch (e) {
+                cachedDriverNotifications = previous;
+                renderInAppNotifications(cachedDriverNotifications);
+                alert("Network error clearing notifications.");
+            }
+        }
+
+        document.addEventListener("DOMContentLoaded", () => {
+            loadInAppNotifications();
+        });
+
+    </script>
+
+    <div id="notificationsDrawerModal"
+        style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.55); z-index:9999; align-items:center; justify-content:flex-end;">
+        <div
+            style="background:#fff; width:380px; max-width:95vw; height:100vh; display:flex; flex-direction:column; box-shadow:-8px 0 28px rgba(0,0,0,0.18);">
+            <div
+                style="padding:16px 18px; border-bottom:1px solid #e2e8f0; display:flex; justify-content:space-between; align-items:center;">
+                <strong style="font-size:15px; color:#1e293b;">🔔 Driver Alerts</strong>
+                <button type="button" onclick="toggleNotificationsDrawer()"
+                    style="background:none; border:none; font-size:20px; color:#64748b; cursor:pointer;">&times;</button>
+            </div>
+            <div
+                style="padding:10px 18px; display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #f1f5f9;">
+                <span style="font-size:12px; color:#64748b;" id="notifCountSummary">0 alerts</span>
+                <div style="display:flex; gap:10px; align-items:center;">
+                    <button type="button" onclick="markAllNotificationsRead()"
+                        style="background:none; border:none; color:#075fce; font-size:12px; font-weight:700; cursor:pointer;">Mark
+                        all as read</button>
+                    <button type="button" onclick="clearAllNotifications()"
+                        style="background:none; border:none; color:#dc2626; font-size:12px; font-weight:700; cursor:pointer;">🗑️
+                        Clear All</button>
+                </div>
+            </div>
+            <div id="notificationsListContainer" style="flex:1; overflow-y:auto; padding:12px 18px;">
+                <div style="text-align:center; padding:30px; color:#94a3b8;">Loading notifications...</div>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/push-notifications.js"></script>
 </body>
 
 </html>
